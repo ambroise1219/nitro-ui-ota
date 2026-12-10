@@ -36,7 +36,7 @@ Run migrations before starting the built server. Check /healthz, /readyz and /op
 
 ## Release and recovery
 
-Follow packages/cli/README.md for exact CLI commands and apps/control-plane/RELEASE-LIFECYCLE.md for exact API routes. Register the runtime descriptor emitted by the native build; do not guess the fingerprint. Use immutable pinned generations, and trust the publisher/compiler to generate compatible bytecode. The server checks registered runtime identity, artifact SHA-256 and size; it does not independently prove the HBC ABI.
+Follow the [CLI guide](../../packages/cli/README.md) for exact commands, the [HTTP API v1 reference](../protocol/api-v1.md) for routes and errors, and the [recovery guide](recovery.md) for incident and device/S3 acceptance procedures. Register the runtime descriptor emitted by the native build; do not guess the fingerprint. Use immutable pinned generations, and trust the publisher/compiler to generate compatible bytecode. The server checks registered runtime identity, artifact SHA-256 and size; it does not independently prove the HBC ABI.
 
 Start with internal distribution. Pause prevents new deliveries but does not revoke existing short-lived download capabilities or already staged releases. Rollback creates a higher sequence targeting a distinct previously confirmed release of the same runtime. Local crash fallback is independent of server rollback. Read channel history after any ambiguous mutation timeout; generic mutation idempotency is not implemented.
 

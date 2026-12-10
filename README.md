@@ -28,7 +28,7 @@ La suite crée sa propre base locale et des identités jetables. Voir le guide d
 - [Audit technique historique Phase 0](docs/audit/phase-0.md)
 - [Architecture cible](docs/architecture/target.md)
 - [Identité runtime et provenance](docs/architecture/runtime-identity.md)
-- [Contrats du protocole v1](docs/protocol/v1.md)
+- [Contrats du protocole v1](docs/protocol/v1.md) · [Référence HTTP API v1](docs/protocol/api-v1.md)
 - [Control Plane et API release](apps/control-plane/README.md) · [Cycle de release](apps/control-plane/RELEASE-LIFECYCLE.md)
 - [Threat model](docs/security/threat-model.md) · [Attestation native](docs/security/attestation.md)
 - [Décisions architecturales](docs/decisions/README.md)
