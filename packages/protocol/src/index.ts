@@ -367,7 +367,7 @@ export function serializeClientEventsForAttestation(input: ClientEventsBatchRequ
   return JSON.stringify({
     applicationPublicId: input.applicationPublicId,
     events: [...input.events]
-      .sort((left, right) => left.eventId.localeCompare(right.eventId))
+      .sort((left, right) => left.eventId < right.eventId ? -1 : left.eventId > right.eventId ? 1 : 0)
       .map((event) => ({
         deploymentId: event.deploymentId ?? null,
         errorCode: event.errorCode ?? null,
