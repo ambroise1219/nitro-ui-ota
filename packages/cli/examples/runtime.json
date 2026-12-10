@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "native": { "version": "1.0.0", "build": "12" },
+  "runtime": {
+    "applicationId": "com.example.app",
+    "platform": "ios",
+    "architecture": "arm64",
+    "minimumOsVersion": "17.0",
+    "buildConfiguration": "release",
+    "versions": {
+      "nitroUi": "0.3.0",
+      "nitroCore": "0.3.0",
+      "react": "19.0.0",
+      "renderer": "0.3.0",
+      "navigation": "0.3.0",
+      "nativeModules": { "ExampleNativeModule": "1.0.0" }
+    },
+    "frameworkId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "hermes": {
+      "version": "260318099.0.0",
+      "compilerHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bytecodeVersion": "100",
+      "flags": ["-O"]
+    },
+    "bundler": {
+      "configHash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "plugins": ["nitro-ui-bundler"],
+      "lockfileHash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "patchesHash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "assets": { "resolverVersion": 1 },
+    "manifestFormatVersion": 1
+  },
+  "runtimeFingerprint": "sha256:58d40b7a6206e367e59a026f45ca711919123c3a06402941156e033f87916fd8"
+}
