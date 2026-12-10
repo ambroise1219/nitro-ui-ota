@@ -1,12 +1,12 @@
 import { readFile } from 'node:fs/promises'
-import { canonicalJson, prettyCanonicalJson, sha256Ref } from './canonical'
+import { canonicalJson, prettyCanonicalJson, sha256Ref } from './canonical.js'
 import {
   ASSET_RESOLVER_VERSION,
   HERMES_BUNDLE_FORMAT,
   MANIFEST_SCHEMA_VERSION,
   RUNTIME_DESCRIPTOR_SCHEMA_VERSION,
-} from './constants'
-import type { RuntimeDescriptor } from './types'
+} from './constants.js'
+import type { RuntimeDescriptor } from './types.js'
 
 type RecordValue = Record<string, unknown>
 

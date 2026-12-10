@@ -4,11 +4,19 @@
   "description": "Release build adapter and runtime fingerprint tooling for NitroUI Static Hermes applications",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./runtime-descriptor": {
+      "types": "./src/runtime-descriptor.ts",
+      "bun": "./src/runtime-descriptor.ts",
+      "node": "./dist/runtime-descriptor.js",
+      "default": "./dist/runtime-descriptor.js"
+    }
   },
   "scripts": {
     "test": "bun test",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "bun build src/runtime-descriptor.ts --target=node --outfile dist/runtime-descriptor.js",
+    "test:node": "bun run build && node test/node-export.mjs"
   },
   "peerDependencies": {
     "nitro-ui-cli": "0.3.x"
