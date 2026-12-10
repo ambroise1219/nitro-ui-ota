@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -202,17 +202,17 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
         return { schemaVersion: 1 as const, provider: "google-play-integrity" as const, challengeId: challenge.challengeId, nonce: challenge.nonce, token };
       }
       const challenge = () => request<{challengeId:string;nonce:string}>("POST", "/api/v1/client/attestation-challenge", 201, undefined, {});
-      async function checkInput(tenant: typeof a, currentReleaseId?: string, fingerprint = tenant.runtime.fingerprint, attestedPackage = tenant.packageName) {
+      async function checkInput(tenant: typeof a, currentReleaseId?: string, fingerprint = tenant.runtime.fingerprint, attestedPackage = tenant.packageName, installation = installationId) {
         const c = await challenge();
         const input = UpdateCheckRequestSchema.parse({
           applicationPublicId: tenant.app.publicId, platform: "android", environment: "production", channel: tenant.channel.name,
-          runtimeFingerprint: fingerprint, bundleFormat: tenant.runtime.runtime.bundleFormat, installationId,
+          runtimeFingerprint: fingerprint, bundleFormat: tenant.runtime.runtime.bundleFormat, installationId: installation,
           ...(currentReleaseId ? { currentReleaseId } : {}),
         });
         return { ...input, attestation: proof(c, computeUpdateCheckRequestHash(input, c.nonce), attestedPackage) };
       }
-      async function check(tenant: typeof a, currentReleaseId?: string) {
-        return UpdateCheckResponseSchema.parse(await request("POST", "/api/v1/client/update-check", 200, undefined, await checkInput(tenant, currentReleaseId)));
+      async function check(tenant: typeof a, currentReleaseId?: string, installation = installationId) {
+        return UpdateCheckResponseSchema.parse(await request("POST", "/api/v1/client/update-check", 200, undefined, await checkInput(tenant, currentReleaseId, tenant.runtime.fingerprint, tenant.packageName, installation)));
       }
       async function sendEvents(events: ClientEvent[], expected = 200) {
         const c = await challenge();
@@ -248,6 +248,45 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
       // project additionally compiles and packages real HBC through the CLI.
       const firstBytes = nitroProject ? await readFile(join(a.nativeDir, "main.hbc")) : Buffer.from("reference OTA release version 1");
       const first = await publish(firstBytes, "build-1", nitroProject ? a.nativeDir : undefined);
+      // Use the persisted salt to select three reproducible boundary cohorts.
+      // Test through HTTP, with a fresh nonce for every check, rather than calling
+      // the server's eligibility helper or accepting a probabilistic sample.
+      const salt = await withTenantTransaction(adminPool, a.id, async (db) => {
+        const result = await db.query<{ rollout_salt: Buffer }>(
+          "SELECT rollout_salt FROM deployments WHERE organization_id=$1 AND id=$2",
+          [a.id, first.deployment.id],
+        );
+        if (!result.rows[0]) throw new Error("Missing initial rollout salt");
+        return result.rows[0].rollout_salt;
+      });
+      const cohorts: (string | undefined)[] = [undefined, undefined, undefined];
+      for (let index = 0; index < 10000 && cohorts.some(id => !id); index++) {
+        const id = "test-rollout-installation-" + index;
+        const bucket = createHmac("sha256", salt).update(id, "utf8").digest().readUInt32BE(0) % 100;
+        const group = bucket < 30 ? 0 : bucket < 60 ? 1 : 2;
+        cohorts[group] ??= id;
+      }
+      if (cohorts.some(id => !id)) throw new Error("Could not select deterministic test cohorts");
+      const [early, middle, late] = cohorts as [string, string, string];
+      const rollout = (percentage: number) => runCli<Deployment>(a.token, ["rollout", "set", a.app.id, a.channel.id, String(percentage), "false"]);
+      const zero = await rollout(0);
+      expect((await check(a, undefined, early)).status).toBe("no-update");
+      const thirty = await rollout(30);
+      expect(thirty.sequence).toBeGreaterThan(zero.sequence);
+      const earlyFirst = await check(a, undefined, early);
+      const earlyRepeat = await check(a, undefined, early);
+      expect(earlyFirst.status).toBe("update");
+      expect(earlyRepeat.status).toBe("update");
+      if (earlyFirst.status === "update" && earlyRepeat.status === "update") {
+        expect(earlyFirst.deployment.deploymentId).toBe(earlyRepeat.deployment.deploymentId);
+      }
+      expect((await check(a, undefined, middle)).status).toBe("no-update");
+      expect((await check(a, undefined, late)).status).toBe("no-update");
+      const sixty = await rollout(60);
+      expect(sixty.sequence).toBeGreaterThan(thirty.sequence);
+      expect((await check(a, undefined, early)).status).toBe("update");
+      expect((await check(a, undefined, middle)).status).toBe("update");
+      expect((await check(a, undefined, late)).status).toBe("no-update");
       const paused = await runCli<Deployment>(a.token, ["rollout", "set", a.app.id, a.channel.id, "100", "true"]);
       expect(paused.rolloutPaused).toBe(true);
       expect((await check(a)).status).toBe("no-update");
