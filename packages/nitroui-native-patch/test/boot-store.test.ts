@@ -327,6 +327,133 @@ for (const platform of ["swift", "java"] as const) {
       expect(run(root, "stage-raw", encodePair(signedPair(one.args, 13, newFingerprint)), 0, newFingerprint)).toBe("staged")
     }, 30000)
 
+    // Keep the release payload unchanged across deployments: the server
+    // authorizes the exact previously healthy artifact with a new sequence.
+    function healthyPair() {
+      const root = freshRoot()
+      const a = artifact(root, "rel_rollback-a", "original-A")
+      const b = artifact(root, "rel_rollback-b", "original-B")
+      const originalA = signedPair(a.args, 1)
+      const originalB = signedPair(b.args, 2)
+      for (const pair of [originalA, originalB]) {
+        expect(run(root, "stage-raw", encodePair(pair))).toBe("staged")
+        expect(run(root, "activate", [pair.release.releaseId])).toBe("scheduled")
+        expect(run(root, "confirm")).toBe(pair.release.releaseId + " pending")
+      }
+      expect(run(root, "boot")).toBe(b.id + " active")
+      function rollback(sequence: number) {
+        return { release: originalA.release, deployment: { ...originalA.deployment, sequence, deploymentId: "dep_rollback-a" } }
+      }
+      return { root, a, b, originalA, originalB, rollback }
+    }
+
+    test("server-signed rollback A→B→A is one-shot, exact, and cannot replay", () => {
+      const { root, a, b, originalA, originalB, rollback } = healthyPair()
+      expect(run(root, "stage-raw", encodePair(originalA), 1)).toBe("")
+      expect(run(root, "stage-raw", encodePair(rollback(2)), 1)).toBe("")
+
+      // The new signature is valid and the alternate file exists with its
+      // own correct digest/size; it must not replace the known release ID.
+      const replacement = artifact(root, a.id, "modified-A")
+      expect(run(root, "stage-raw", encodePair(signedPair(replacement.args, 3)), 1)).toBe("")
+      const wrongSize = structuredClone(rollback(3))
+      wrongSize.release.artifacts[0]!.size += 1
+      expect(run(root, "stage-raw", encodePair(wrongSize), 1)).toBe("")
+      const wrongIdentity = structuredClone(rollback(3))
+      wrongIdentity.release.runtime.frameworkId = newFingerprint
+      expect(run(root, "stage-raw", encodePair(wrongIdentity), 1)).toBe("")
+      const tampered = encodePair(rollback(3))
+      tampered[6] = (tampered[6]![0] === "A" ? "B" : "A") + tampered[6]!.slice(1)
+      expect(run(root, "stage-raw", tampered, 1)).toBe("")
+      const partial = structuredClone(rollback(3))
+      partial.deployment.rollout.percentage = 50
+      expect(run(root, "stage-raw", encodePair(partial), 1)).toBe("")
+
+      // None of those failures consumed sequence 3.
+      const valid = encodePair(rollback(3))
+      expect(run(root, "stage-raw", valid)).toBe("staged")
+      expect(run(root, "boot")).toBe(b.id + " active")
+      expect(run(root, "activate", [a.id])).toBe("scheduled")
+      expect(run(root, "resolver-confirm")).toBe(a.id + " pending")
+      expect(run(root, "boot")).toBe(a.id + " active")
+      expect(run(root, "stage-raw", valid, 1)).toBe("")
+      expect(run(root, "stage-raw", encodePair(originalB), 1)).toBe("")
+      // B was retained as the newly previous healthy release.
+      const redeployB = { release: originalB.release, deployment: { ...originalB.deployment, sequence: 4 } }
+      expect(run(root, "stage-raw", encodePair(redeployB))).toBe("staged")
+      expect(run(root, "activate", [b.id])).toBe("scheduled")
+      expect(run(root, "confirm")).toBe(b.id + " pending")
+      expect(run(root, "boot")).toBe(b.id + " active")
+    }, 60000)
+
+    test("killed signed rollback attempt restores B and removes failed A from previous", async () => {
+      const { root, a, b, rollback } = healthyPair()
+      expect(run(root, "stage-raw", encodePair(rollback(3)))).toBe("staged")
+      expect(run(root, "activate", [a.id])).toBe("scheduled")
+      const holder = Bun.spawn([...command, root, fingerprint, "hold"], {
+        stdin: "pipe", stdout: "pipe", stderr: "pipe", env: keyEnv,
+      })
+      try {
+        const reader = holder.stdout.getReader()
+        let output = ""
+        const deadline = setTimeout(() => holder.kill("SIGKILL"), 10000)
+        try {
+          while (!output.includes("READY\n")) {
+            const result = await reader.read()
+            if (result.done) throw new Error("rollback holder exited before acquiring lease")
+            output += new TextDecoder().decode(result.value)
+          }
+        } finally { clearTimeout(deadline); reader.releaseLock() }
+        expect(run(root, "boot", [], 1)).toBe("")
+        holder.kill("SIGKILL")
+        await holder.exited
+        expect(run(root, "boot")).toBe(b.id + " active")
+        expect(run(root, "stage-raw", encodePair(rollback(4)), 1)).toBe("")
+        // A is rejected, so a later local rollback cannot resurrect it.
+        expect(run(root, "rollback")).toBe("rolled-back")
+        expect(run(root, "boot")).toBe("embedded")
+      } finally {
+        if (holder.exitCode === null) holder.kill("SIGKILL")
+        await holder.exited
+      }
+    }, 60000)
+
+    test("signed rollback failure paths remove the pending/previous alias without losing B", () => {
+      for (const failure of ["reject", "tamper", "cancel"]) {
+        const { root, a, b, rollback } = healthyPair()
+        expect(run(root, "stage-raw", encodePair(rollback(3)))).toBe("staged")
+        if (failure === "cancel") {
+          expect(run(root, "rollback")).toBe("rolled-back")
+        } else {
+          expect(run(root, "activate", [a.id])).toBe("scheduled")
+          if (failure === "tamper") writeFileSync(a.path, "corrupted!")
+          else expect(run(root, "resolver-reject")).toBe(a.id + " pending")
+        }
+        expect(run(root, "boot")).toBe(b.id + " active")
+        // Restore the exact file to demonstrate denial is due to rejection.
+        writeFileSync(a.path, "original-A")
+        expect(run(root, "stage-raw", encodePair(rollback(4)), 1)).toBe("")
+        expect(run(root, "rollback")).toBe("rolled-back")
+        expect(run(root, "boot")).toBe("embedded")
+      }
+    }, 60000)
+
+    test("local active failure while signed rollback is staged consumes the exact pending alias", () => {
+      const { root, a, b, rollback, originalB } = healthyPair()
+      expect(run(root, "stage-raw", encodePair(rollback(3)))).toBe("staged")
+      writeFileSync(b.path, "corrupted!")
+      expect(run(root, "boot")).toBe(a.id + " active")
+      expect(run(root, "boot")).toBe(a.id + " active")
+      expect(run(root, "activate", [a.id], 1)).toBe("")
+      writeFileSync(b.path, "original-B")
+      expect(run(root, "stage-raw", encodePair({
+        release: originalB.release, deployment: { ...originalB.deployment, sequence: 4 }
+      }), 1)).toBe("")
+      const c = artifact(root, "rel_rollback-c", "original-C")
+      expect(run(root, "stage-raw", encodePair(signedPair(c.args, 3)), 1)).toBe("")
+      expect(run(root, "stage-raw", encodePair(signedPair(c.args, 4)))).toBe("staged")
+    }, 60000)
+
   })
 }
 
