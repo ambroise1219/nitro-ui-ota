@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { describe, expect, test } from 'bun:test'
 import { buildNitroBundle, readHbcHeader, type BuildNitroBundleOptions } from '../src'
 
@@ -56,14 +56,20 @@ describe('installed NitroUI release bundler smoke test', () => {
           minimumOsVersion: '16.0',
         },
       }
-      const originalFingerprint = await readFile(iosNative.fingerprintPath, 'utf8')
-      await writeFile(iosNative.fingerprintPath, `sha256:${'0'.repeat(64)}\n`)
-      await expect(buildNitroBundle(otaOptions)).rejects.toThrow('runtime.json and runtime.fingerprint sidecar do not match')
-      await writeFile(iosNative.fingerprintPath, originalFingerprint)
+      const corrupted = join(outputRoot, 'corrupted-target')
+      await mkdir(corrupted)
+      await cp(iosNative.runtimePath, join(corrupted, 'runtime.json'))
+      await writeFile(join(corrupted, 'runtime.fingerprint'), `sha256:${'0'.repeat(64)}\n`)
+      await expect(buildNitroBundle({ ...otaOptions, targetRuntimePath: join(corrupted, 'runtime.json') })).rejects.toThrow('runtime.json and runtime.fingerprint sidecar do not match')
 
       const ota = await buildNitroBundle(otaOptions)
       expect(ota.runtimeDescriptor.fingerprint).toBe(iosNative.runtimeDescriptor.fingerprint)
       expect((await readdir(otaOutput)).sort()).toEqual(['main.hbc', 'runtime.fingerprint', 'runtime.json'])
+      expect(await realpath(otaOutput)).toBe(dirname(ota.bundlePath))
+      const second = await buildNitroBundle(otaOptions)
+      expect(dirname(second.bundlePath)).not.toBe(dirname(ota.bundlePath))
+      expect(await realpath(otaOutput)).toBe(dirname(second.bundlePath))
+      expect(await readFile(ota.bundlePath)).toEqual(await readFile(second.bundlePath))
     } finally {
       await rm(outputRoot, { recursive: true, force: true })
     }
