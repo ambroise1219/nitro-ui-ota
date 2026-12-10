@@ -26,7 +26,7 @@ The services are published on loopback only:
 | S3 API | `http://127.0.0.1:9000` | `http://rustfs:9000` |
 | RustFS console | `http://127.0.0.1:9001` | `http://rustfs:9001` |
 
-The PostgreSQL and RustFS data directories use named Docker volumes. PostgreSQL initializes three roles: `ota_bootstrap` owns the local database and is used only for administration; `ota_migrator` owns the `ota` schema and creates schema objects; `ota_app` is a non-superuser, `NOBYPASSRLS` application role and receives default DML privileges on objects created by the migrator. RustFS runs as UID/GID `10001:10001`; a one-shot helper initializes the ownership of its named data and log volumes before the service starts.
+The PostgreSQL and RustFS data directories use named Docker volumes. PostgreSQL initializes four roles: `ota_bootstrap` owns the local database and is used only for administration; `ota_migrator` owns the `ota` schema and creates schema objects; `ota_app` is the non-superuser, `NOBYPASSRLS` application role; and `ota_token_admin` is a separate, non-superuser, `NOBYPASSRLS`, `NOINHERIT` login for one-time API-token provisioning. The Control Plane migration grants `ota_token_admin` only schema usage, SELECT on organizations/projects, and INSERT on api_tokens/audit_events. It receives no schema ownership, CREATE, role membership, or general migration privileges. RustFS runs as UID/GID `10001:10001`; a one-shot helper initializes the ownership of its named data and log volumes before the service starts.
 
 Open the RustFS console at `http://127.0.0.1:9001` and sign in with `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` from `.env`. Create the private bucket named by `S3_BUCKET` (default: `ota-artifacts`) before running code that uploads artifacts.
 
@@ -36,10 +36,12 @@ Open the RustFS console at `http://127.0.0.1:9001` and sign in with `S3_ACCESS_K
 |---|---|---|
 | `DATABASE_URL` | PostgreSQL connection string for the non-superuser application role | `postgresql://ota_app:...@127.0.0.1:54329/ota_dev` |
 | `MIGRATOR_DATABASE_URL` | PostgreSQL connection string for schema migrations | `postgresql://ota_migrator:...@127.0.0.1:54329/ota_dev` |
+| `TOKEN_ADMIN_DATABASE_URL` | PostgreSQL connection string for one-time API-token provisioning | `postgresql://ota_token_admin:...@127.0.0.1:54329/ota_dev` |
 | `POSTGRES_DB` | Database created by the local PostgreSQL image | `ota_dev` |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` | Bootstrap superuser credentials; reserve for local administration | `ota_bootstrap` / local-only password |
 | `POSTGRES_APP_USER` / `POSTGRES_APP_PASSWORD` | Non-superuser credentials used by the Control Plane | `ota_app` / local-only password |
 | `POSTGRES_MIGRATOR_USER` / `POSTGRES_MIGRATOR_PASSWORD` | Credentials used by the migration runner | `ota_migrator` / local-only password |
+| `POSTGRES_TOKEN_ADMIN_USER` / `POSTGRES_TOKEN_ADMIN_PASSWORD` | Credentials used only by the API-token provisioning command | `ota_token_admin` / local-only password |
 | `POSTGRES_PORT` | Host port bound to loopback | `54329` |
 | `S3_ENDPOINT` | S3 endpoint used by processes on the host | `http://127.0.0.1:9000` |
 | `S3_REGION` | S3 signing region | `us-east-1` |
@@ -55,7 +57,7 @@ The `.env.example` file contains deliberately non-production values. Replace the
 
 ## Database migrations
 
-The architecture requires versioned SQL migrations against the dedicated PostgreSQL database. `infra/postgres/init/001-roles.sql` runs only when PostgreSQL initializes an empty data volume; it creates login roles with no superuser, database-creation, role-creation, replication, or RLS-bypass privileges. The migration role owns the `ota` schema; default privileges grant the application role DML access to tables, sequence access, and function execution for objects created by the migration role. These initialization scripts run only for a fresh volume. The Control Plane package and its migration runner have not been added to this repository baseline yet, so there is currently no migration command or schema to apply. When that package lands, its migration command should use `MIGRATOR_DATABASE_URL`, be documented alongside the package, and be exposed through the workspace scripts. The running application should use `DATABASE_URL`. Keep applied migration files immutable and run migrations against the local database before starting the Control Plane.
+The architecture requires versioned SQL migrations against the dedicated PostgreSQL database. `infra/postgres/init/001-roles.sql` runs only when PostgreSQL initializes an empty data volume; it creates login roles with no superuser, database-creation, role-creation, replication, or RLS-bypass privileges. `ota_token_admin` also has `NOINHERIT`; the Control Plane migration supplies its narrow schema/table grants after creating the schema. These initialization scripts run only for a fresh volume. The Control Plane package and its migration runner have not been added to this repository baseline yet, so there is currently no migration command or schema to apply. When that package lands, its migration command should use `MIGRATOR_DATABASE_URL`, the token provisioning command should use `TOKEN_ADMIN_DATABASE_URL`, and the server should use `DATABASE_URL`. Keep applied migration files immutable and run migrations against the local database before starting the Control Plane.
 
 To inspect the local database directly:
 

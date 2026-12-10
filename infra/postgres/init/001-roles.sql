@@ -4,6 +4,8 @@
 \getenv app_password POSTGRES_APP_PASSWORD
 \getenv migrator_user POSTGRES_MIGRATOR_USER
 \getenv migrator_password POSTGRES_MIGRATOR_PASSWORD
+\getenv token_admin_user POSTGRES_TOKEN_ADMIN_USER
+\getenv token_admin_password POSTGRES_TOKEN_ADMIN_PASSWORD
 \getenv database_name POSTGRES_DB
 
 SELECT format(
@@ -16,8 +18,13 @@ SELECT format(
   :'migrator_user',
   :'migrator_password'
 ) \gexec
+SELECT format(
+  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD %L',
+  :'token_admin_user',
+  :'token_admin_password'
+) \gexec
 
-SELECT format('GRANT CONNECT ON DATABASE %I TO %I, %I', :'database_name', :'app_user', :'migrator_user') \gexec
+SELECT format('GRANT CONNECT ON DATABASE %I TO %I, %I, %I', :'database_name', :'app_user', :'migrator_user', :'token_admin_user') \gexec
 
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 SELECT format('CREATE SCHEMA ota AUTHORIZATION %I', :'migrator_user') \gexec

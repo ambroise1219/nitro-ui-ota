@@ -27,6 +27,8 @@ jobs:
           POSTGRES_APP_PASSWORD: ota_app_local_only
           POSTGRES_MIGRATOR_USER: ota_migrator
           POSTGRES_MIGRATOR_PASSWORD: ota_migrator_local_only
+          POSTGRES_TOKEN_ADMIN_USER: ota_token_admin
+          POSTGRES_TOKEN_ADMIN_PASSWORD: ota_token_admin_local_only
         ports:
           - 5432:5432
         options: >-
@@ -39,6 +41,7 @@ jobs:
       NODE_ENV: test
       DATABASE_URL: postgresql://ota_app:ota_app_local_only@127.0.0.1:5432/ota_test
       MIGRATOR_DATABASE_URL: postgresql://ota_migrator:ota_migrator_local_only@127.0.0.1:5432/ota_test
+      TOKEN_ADMIN_DATABASE_URL: postgresql://ota_token_admin:ota_token_admin_local_only@127.0.0.1:5432/ota_test
     steps:
       - name: Check out source
         uses: actions/checkout@v7
