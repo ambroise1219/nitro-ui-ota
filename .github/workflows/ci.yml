@@ -23,8 +23,12 @@ jobs:
           POSTGRES_DB: ota_test
           POSTGRES_USER: ota_bootstrap
           POSTGRES_PASSWORD: ota_bootstrap_local_only
-          POSTGRES_APP_USER: ota_app
-          POSTGRES_APP_PASSWORD: ota_app_local_only
+          POSTGRES_ADMIN_USER: ota_admin
+          POSTGRES_ADMIN_PASSWORD: ota_admin_local_only
+          POSTGRES_CLIENT_USER: ota_client
+          POSTGRES_CLIENT_PASSWORD: ota_client_local_only
+          POSTGRES_ATTESTATION_USER: ota_attestation
+          POSTGRES_ATTESTATION_PASSWORD: ota_attestation_local_only
           POSTGRES_MIGRATOR_USER: ota_migrator
           POSTGRES_MIGRATOR_PASSWORD: ota_migrator_local_only
           POSTGRES_TOKEN_ADMIN_USER: ota_token_admin
@@ -39,10 +43,14 @@ jobs:
           --health-start-period 10s
     env:
       NODE_ENV: test
-      DATABASE_URL: postgresql://ota_app:ota_app_local_only@127.0.0.1:5432/ota_test
+      DATABASE_URL: postgresql://ota_admin:ota_admin_local_only@127.0.0.1:5432/ota_test
+      CLIENT_DATABASE_URL: postgresql://ota_client:ota_client_local_only@127.0.0.1:5432/ota_test
+      ATTESTATION_DATABASE_URL: postgresql://ota_attestation:ota_attestation_local_only@127.0.0.1:5432/ota_test
       MIGRATOR_DATABASE_URL: postgresql://ota_migrator:ota_migrator_local_only@127.0.0.1:5432/ota_test
       TOKEN_ADMIN_DATABASE_URL: postgresql://ota_token_admin:ota_token_admin_local_only@127.0.0.1:5432/ota_test
-      TEST_DATABASE_URL: postgresql://ota_app:ota_app_local_only@127.0.0.1:5432/ota_test
+      TEST_DATABASE_URL: postgresql://ota_admin:ota_admin_local_only@127.0.0.1:5432/ota_test
+      TEST_CLIENT_DATABASE_URL: postgresql://ota_client:ota_client_local_only@127.0.0.1:5432/ota_test
+      TEST_ATTESTATION_DATABASE_URL: postgresql://ota_attestation:ota_attestation_local_only@127.0.0.1:5432/ota_test
       TEST_MIGRATOR_DATABASE_URL: postgresql://ota_migrator:ota_migrator_local_only@127.0.0.1:5432/ota_test
       TEST_TOKEN_ADMIN_DATABASE_URL: postgresql://ota_token_admin:ota_token_admin_local_only@127.0.0.1:5432/ota_test
     steps:
