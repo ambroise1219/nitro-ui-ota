@@ -1,5 +1,7 @@
 # Plan d'implémentation
 
+Les listes ci-dessous sont les objectifs historiques. Le tableau d’état final distingue les fonctionnalités livrées localement et les écarts.
+
 Le code ne commence qu'après l'établissement de l'architecture et des contrats v1 dans les documents Phase 0. Chaque phase doit produire un résultat démontrable.
 
 ## Phase A — Audit et architecture
@@ -84,3 +86,17 @@ Critère de sortie : scénario end-to-end complet sur deux applications indépen
 7. Test d'isolation croisée entre applications et tenants.
 
 Pas de publication store, de déploiement externe, de rotation de clés de production ni de migration irréversible sans autorisation explicite.
+
+
+## État de réalisation du vertical slice
+
+| Phase | Implémenté et testé localement | Non livré ou non validé |
+|---|---|---|
+| A | Architecture et audit | Actualisation avant production |
+| B | RLS, rôles, API release/channel, upload via Control Plane, validation/signature, rollout monotone, rollback, attestation serveur, événements/reçus et compteurs | S3 réel, keysets/révocation automatisés, idempotence générale, gestion avancée des clés/analytics |
+| C | Empreinte/runtime strict, build HBC, client transactionnel de référence, patch natif signé et récupération testée sur hôte | Intégration native du transport, attestation acquise sur appareil, télémétrie native, registry assets, builds/appareils, stabilité après premier rendu |
+| D | CLI de configuration, runtime, build, release et rollout/rollback; exécution contre le serveur réel de test | Login interactif/OIDC et stockage sécurisé local des jetons ne sont pas livrés |
+| E | Façade de console externe dans le dépôt consommateur, publication d'une release prête, rollout/rollback, compteurs et rôles testés localement | Déploiement, gestion des clés et upload dans la console; pas de dépendance du moteur sur ce consommateur |
+| F | Tests locaux de panne et de concurrence, PostgreSQL réel, signatures, CLI, HBC, Swift/Java hôtes | Charge, audit indépendant, restore réel, CI sur appareils et stockage externe |
+
+Voir [recette reproductible](../operations/vertical-ota.md), [récupération et gates](../operations/recovery.md) et [attestation](../security/attestation.md). Les résultats hôtes ne permettent pas de déclarer une validation physique, ni une autorisation des stores.

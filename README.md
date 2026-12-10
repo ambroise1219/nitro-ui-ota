@@ -30,10 +30,10 @@ La suite crée sa propre base locale et des identités jetables. Voir le guide d
 - [Identité runtime et provenance](docs/architecture/runtime-identity.md)
 - [Contrats du protocole v1](docs/protocol/v1.md)
 - [Control Plane et API release](apps/control-plane/README.md) · [Cycle de release](apps/control-plane/RELEASE-LIFECYCLE.md)
-- [Threat model](docs/security/threat-model.md)
+- [Threat model](docs/security/threat-model.md) · [Attestation native](docs/security/attestation.md)
 - [Décisions architecturales](docs/decisions/README.md)
 - [Plan d'implémentation et jalons](docs/roadmap/implementation-plan.md)
-- [Développement local](docs/development.md) · [Exploitation et recette](docs/operations/vertical-ota.md)
+- [Développement local](docs/development.md) · [Exploitation et recette](docs/operations/vertical-ota.md) · [Récupération et gates](docs/operations/recovery.md)
 - [CLI](packages/cli/README.md) · [Adaptateur NitroUI](packages/nitro-adapter/README.md)
 - [Client transactionnel](packages/client-core/README.md) · [Patch natif](packages/nitroui-native-patch/README.md)
 
