@@ -71,7 +71,13 @@ function normalizeNativeBuildMetadata(
     if (!supplied || !supplied.version.trim() || !supplied.build.trim()) {
       throw new Error('Native runtime generation requires non-empty nativeBuild.version and nativeBuild.build.')
     }
-    return { ...supplied, configurationSha256, signing }
+    return {
+      version: supplied.version,
+      build: supplied.build,
+      ...(supplied.compatibilityRevision !== undefined ? { compatibilityRevision: supplied.compatibilityRevision } : {}),
+      configurationSha256,
+      signing,
+    }
   }
   if (!target) throw new Error('OTA build is missing its target runtime descriptor.')
   if (supplied) {
@@ -85,7 +91,13 @@ function normalizeNativeBuildMetadata(
       throw new Error('OTA compatibilityRevision must match the target runtime descriptor.')
     }
   }
-  return { ...target.nativeBuild, configurationSha256, signing }
+  return {
+    version: target.nativeBuild.version,
+    build: target.nativeBuild.build,
+    ...(target.nativeBuild.compatibilityRevision !== undefined ? { compatibilityRevision: target.nativeBuild.compatibilityRevision } : {}),
+    configurationSha256,
+    signing,
+  }
 }
 
 function chooseDetectedSigningValue(

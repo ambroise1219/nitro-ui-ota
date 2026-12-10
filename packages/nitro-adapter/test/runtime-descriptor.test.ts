@@ -8,6 +8,7 @@ import {
   fingerprintRuntimeDescriptor,
   readHbcHeader,
   RuntimeCompatibilityError,
+  serializeRuntimeDescriptor,
   validateRuntimeDescriptor,
 } from '../src'
 import type { RuntimeDescriptor } from '../src'
@@ -17,6 +18,15 @@ const guardPath = fileURLToPath(new URL('./fixtures/framework-guard.dump', impor
 const runtimeInput = JSON.parse(readFileSync(fixturePath, 'utf8')) as Omit<RuntimeDescriptor, 'fingerprint'>
 
 describe('runtime descriptor', () => {
+  test('rejects unknown metadata before fingerprinting, validating or serializing', () => {
+    const descriptor = createRuntimeDescriptor(runtimeInput)
+    const malicious = { ...descriptor, nativeBuild: { ...descriptor.nativeBuild, secret: 'DO_NOT_EMBED' } }
+    expect(() => fingerprintRuntimeDescriptor(malicious)).toThrow('Unknown or unsupported')
+    expect(() => validateRuntimeDescriptor(malicious)).toThrow('Unknown or unsupported')
+    expect(() => serializeRuntimeDescriptor(malicious)).toThrow('Unknown or unsupported')
+    expect(() => createRuntimeDescriptor({ ...runtimeInput, runtime: { ...runtimeInput.runtime, assets: { ...runtimeInput.runtime.assets, extra: 'private' } } } as typeof runtimeInput)).toThrow('Unknown or unsupported')
+  })
+
   test('fingerprint is deterministic and excludes descriptive native version/build', () => {
     const first = createRuntimeDescriptor(runtimeInput)
     const second = createRuntimeDescriptor({
