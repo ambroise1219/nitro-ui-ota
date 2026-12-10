@@ -1,5 +1,6 @@
 import { Pool } from "pg";
 import { buildServer } from "./server.js";
+import { createNativeAttestationDependencies } from "./attestation-provider.js";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error("DATABASE_URL is required.");
@@ -33,7 +34,8 @@ const attestationPool = new Pool({
   application_name: "ota-control-plane-attestation",
 });
 
-const app = await buildServer({ pool: adminPool, clientPool, attestationPool });
+const app = await buildServer({ pool: adminPool, clientPool, attestationPool,
+  ...createNativeAttestationDependencies({ pool: attestationPool, env: process.env }) });
 const port = Number(process.env.PORT ?? 8080);
 const host = process.env.HOST ?? "127.0.0.1";
 

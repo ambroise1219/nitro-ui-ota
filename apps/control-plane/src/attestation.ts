@@ -89,5 +89,31 @@ export function computeClientEventsRequestHash(input: ClientEventsBatchRequest, 
 }
 
 export function hashAttestationNonce(nonce: string): Buffer {
-  return createHash("sha256").update(Buffer.from(nonce, "base64url")).digest();
+  if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) {
+    throw new TypeError("Attestation nonce must be a canonical Base64URL 32-byte value");
+  }
+  const decoded = Buffer.from(nonce, "base64url");
+  if (decoded.length !== 32 || decoded.toString("base64url") !== nonce) {
+    throw new TypeError("Attestation nonce must be a canonical Base64URL 32-byte value");
+  }
+  return createHash("sha256").update(decoded).digest();
+}
+
+/** Provider input for generateAssertion: hash these exact UTF-8 bytes on device. */
+export function createAppleAssertionClientData(nonce: string, requestHash: string): Buffer {
+  hashAttestationNonce(nonce);
+  assertRequestHash(requestHash);
+  return Buffer.from(JSON.stringify({ challenge: nonce, requestHash }), "utf8");
+}
+
+/** Play Integrity transports the same canonical request digest as unpadded Base64URL. */
+export function toPlayIntegrityRequestHash(requestHash: string): string {
+  assertRequestHash(requestHash);
+  return Buffer.from(requestHash, "hex").toString("base64url");
+}
+
+function assertRequestHash(requestHash: string): void {
+  if (typeof requestHash !== "string" || requestHash.length !== 64 || !/^[a-f0-9]{64}$/.test(requestHash)) {
+    throw new TypeError("Attestation request hash must be a lowercase SHA-256 hex digest");
+  }
 }
