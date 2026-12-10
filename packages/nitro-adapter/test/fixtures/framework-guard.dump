@@ -1,0 +1,8 @@
+    LoadConstString   r3, "0123456789abcdef"...
+    JStrictNotEqual   L2, r4, r3
+    GetById           r5, r6, 3, "start"
+    Ret               r0
+L2:
+    LoadConstString   r8, "Rebuild the app a"...
+
+s812[ASCII]: Rebuild the app and its bytecode with the same native framework.

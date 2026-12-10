@@ -1,0 +1,20 @@
+{
+  "name": "@ota/nitroui-adapter",
+  "version": "0.1.0",
+  "description": "Release build adapter and runtime fingerprint tooling for NitroUI Static Hermes applications",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "nitro-ui-cli": "0.3.x"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.11",
+    "typescript": "^5.9.3"
+  }
+}

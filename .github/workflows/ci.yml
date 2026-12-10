@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Node 22 / Bun 1.4.5
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17.12-alpine3.25
+        env:
+          POSTGRES_DB: ota_test
+          POSTGRES_USER: ota_bootstrap
+          POSTGRES_PASSWORD: ota_bootstrap_local_only
+          POSTGRES_APP_USER: ota_app
+          POSTGRES_APP_PASSWORD: ota_app_local_only
+          POSTGRES_MIGRATOR_USER: ota_migrator
+          POSTGRES_MIGRATOR_PASSWORD: ota_migrator_local_only
+          POSTGRES_TOKEN_ADMIN_USER: ota_token_admin
+          POSTGRES_TOKEN_ADMIN_PASSWORD: ota_token_admin_local_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ota_bootstrap -d ota_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+          --health-start-period 10s
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://ota_app:ota_app_local_only@127.0.0.1:5432/ota_test
+      MIGRATOR_DATABASE_URL: postgresql://ota_migrator:ota_migrator_local_only@127.0.0.1:5432/ota_test
+      TOKEN_ADMIN_DATABASE_URL: postgresql://ota_token_admin:ota_token_admin_local_only@127.0.0.1:5432/ota_test
+      TEST_DATABASE_URL: postgresql://ota_app:ota_app_local_only@127.0.0.1:5432/ota_test
+      TEST_MIGRATOR_DATABASE_URL: postgresql://ota_migrator:ota_migrator_local_only@127.0.0.1:5432/ota_test
+      TEST_TOKEN_ADMIN_DATABASE_URL: postgresql://ota_token_admin:ota_token_admin_local_only@127.0.0.1:5432/ota_test
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Set up Bun 1.4.5
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          else
+            bun install --no-save
+          fi
+
+      - name: Initialize least-privilege database roles
+        run: |
+          container_id="$(docker ps --filter 'ancestor=postgres:17.12-alpine3.25' --format '{{.ID}}' | head -n 1)"
+          test -n "$container_id"
+          docker exec -i "$container_id" psql -v ON_ERROR_STOP=1 --username ota_bootstrap --dbname ota_test < infra/postgres/init/001-roles.sql
+
+      - name: Lint workspaces
+        run: bun run --filter '*' --if-present lint
+
+      - name: Typecheck workspaces
+        run: bun run --filter '*' --if-present typecheck
+
+      - name: Test
+        run: bun test --pass-with-no-tests
+
+      - name: Build workspaces
+        run: bun run --filter '*' --if-present build
