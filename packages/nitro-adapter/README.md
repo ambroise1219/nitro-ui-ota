@@ -19,7 +19,7 @@ const native = await buildNitroBundle({
   outputDirectory: '.ota/native/ios',
   mode: 'native',
   runtime: {
-    applicationId: 'app_public_id',
+    applicationId: '01234567-89ab-4def-8123-456789abcdef',
     bundleIdentifier: 'com.example.app',
     platform: 'ios',
     architectures: ['arm64'],
@@ -53,7 +53,7 @@ const ota = await buildNitroBundle({
   mode: 'ota',
   targetRuntimePath: 'ios/App.app/runtime.json',
   runtime: {
-    applicationId: 'app_public_id',
+    applicationId: '01234567-89ab-4def-8123-456789abcdef',
     bundleIdentifier: 'com.example.app',
     platform: 'ios',
     architectures: ['arm64'],
@@ -84,7 +84,7 @@ For an Android production build, pass `signing: { profile: 'production', package
 
 `runtime.json` covers:
 
-- Public OTA application ID, native bundle identifier, platform, architecture set, and minimum OS/API.
+- Internal registered OTA application UUID, native bundle identifier, platform, architecture set, and minimum OS/API.
 - Native project source/build configuration digest and public signing identity (iOS Team ID/application identifier prefix or Android package name/certificate SHA-256).
 - NitroUI CLI, bundler, core, runtime, renderer, navigation, layout, layout provider, networking, and Nitro Hermes package versions; React version.
 - Every module in `.nitro/<platform>/packages.json`, including module/package name, version, and a SHA-256 digest of its source tree.
@@ -104,37 +104,11 @@ The adapter therefore uses the installed Hermes disassembler to identify the `Lo
 
 ## Native runtime integration status
 
-The build adapter and metadata generation are exercised against the installed NitroUI 0.3.0 package for both iOS and Android. The smoke test also builds an OTA-only artifact against the generated iOS native descriptor. This proves the bundling and compatibility checks; it does not prove that a native app can load a downloaded HBC.
+The build adapter and descriptor generation are exercised against the installed NitroUI 0.3.0 package for iOS and Android, including an OTA-only build against a native descriptor. This demonstrates bundle compatibility, not execution on a mobile device.
 
-NitroUI 0.3.0 does not expose a production OTA bundle resolver:
+The upstream version has no production OTA resolver. The separate [version-pinned native patch](../nitroui-native-patch/README.md) adds resolver and startup/rejection callbacks, signed staging, a durable boot journal and embedded fallback. Host Swift and Java tests verify this implementation. The [reference transactional client](../client-core/README.md) exercises the full HTTP/download/activation lifecycle on a host; it is not a mobile bridge. An actual native download/transport/attestation/event adapter and device-level acceptance remain required. See the patch README for its restricted signed-payload grammar, rollout constraints and platform limitations.
 
-- iOS `NitroUIAppDelegate` keeps its runtime and `runJavaScript()` private and loads `main.hbc` directly (`nitro-ui-runtime/Sources/NitroUIRuntime/NitroUIAppDelegate.swift:5-7,59-70`). `DevLoader` is public but explicitly documented as loading JavaScript from a development server (`DevLoader.swift:3-10`). `JSRuntime` exposes local-file execution, but that alone is not a production bootstrap contract (`JSRuntime.swift:27-54`).
-- Android `NitroActivity.startBundled()` is private and copies the embedded `main.js` asset before calling `JSRuntime.evaluateFile()` (`android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt:55-71`). `JSRuntime.evaluateFile()` is public, while `setActive()` and memory-pressure handling are internal (`JSRuntime.kt:25-43`). Static Hermes is installed before app bytecode evaluation (`android/src/main/cpp/AndroidRuntime.cpp:30-32`).
-
-The smallest upstream hooks are:
-
-1. **iOS:** add an injectable `BundleResolver` to `NitroUIAppDelegate`, called from `runJavaScript()` before `JSRuntime.runJavaScript(fromFileURL:)`, with the embedded `main.hbc` as the default. Add a callback after the first root is mounted so the native adapter can persist `markReady`; startup failure or process death must leave the pending marker for next-launch rollback.
-2. **Android:** add `protected open fun resolveBundleFile(): File` to `NitroActivity` and call it inside `startBundled()` before `evaluateFile()`. Keep session, renderer, `setActive()`, and lifecycle ownership in `NitroActivity`. Add an `onBundleReady` callback after the window is created and visible so the adapter can persist `markReady`.
-
-The upstream API could stay this small (proposed signatures; these do not exist in NitroUI 0.3.0):
-
-```swift
-public protocol NitroBundleResolver {
-  func resolveBundleURL(fallback: URL) throws -> URL
-  func didMountFirstRoot(bundleURL: URL)
-}
-```
-
-```kotlin
-protected open fun resolveBundleFile(): File = copyEmbeddedBundleAsset(bundleAsset)
-protected open fun onBundleReady(bundleFile: File) {}
-```
-
-The host should catch resolver/evaluation failures, use the embedded bundle for the current launch, and leave the unconfirmed OTA attempt eligible for rollback on the next process start.
-
-`@ota/client-core` defines the host contract and pure boot-state transitions, but no Swift/Kotlin bridge, persistent state store, Ed25519 verifier, download manager, or native activation code is implemented here. Those pieces and physical-device tests remain required before claiming OTA loading is operational. Tests must cover release builds, offline startup, signature/hash rejection, first-launch crashes, rollback, process death, native module initialization, and iOS/Android asset behavior.
-
-Static imports of images and fonts remain native resources. Changing them changes the asset digest and rejects OTA compatibility; use the protocol's explicit external-asset mechanism for independently downloadable resources. Store-policy classification still applies to every update.
+Static imports of images and fonts remain native resources; changing them changes the asset digest and rejects OTA compatibility. This adapter does not deliver an external asset registry. Store-policy classification applies to every update.
 
 ## Node-compatible runtime descriptor API
 
