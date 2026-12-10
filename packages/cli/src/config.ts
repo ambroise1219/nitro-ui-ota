@@ -1,6 +1,7 @@
 import { access, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { CliError, EXIT_CODES, isRecord } from "./errors.js";
+import { importPublicKey } from "@ota/security";
 import { parseJsonUniqueKeys } from "./json.js";
 
 export type Platform = "ios" | "android";
@@ -34,13 +35,14 @@ function assertAllowedKeys(value: Record<string, unknown>, allowed: string[], la
 function optionalString(value: unknown, label: string): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string" || value.trim().length === 0) invalid(`${label} must be a non-empty string.`);
+  if (/-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/.test(value)) invalid(`${label} must not contain private keys.`);
   return value.trim();
 }
 
 export function validateConfig(value: unknown): CliConfig {
   if (!isRecord(value)) invalid("Configuration must be a JSON object.");
   assertAllowedKeys(value, ["$schema", "version", "defaults", "runtime", "release"], "Configuration");
-  if (value.$schema !== undefined && typeof value.$schema !== "string") invalid("$schema must be a string when provided.");
+  if (value.$schema !== undefined) optionalString(value.$schema, "$schema");
   if (value.version !== 1) invalid("Configuration version must be 1.");
 
   let defaults: CliConfig["defaults"];
@@ -74,10 +76,12 @@ export function validateConfig(value: unknown): CliConfig {
       publicKeys = {};
       for (const [keyId, pemValue] of Object.entries(value.release.publicKeys)) {
         if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(keyId)) invalid(`release.publicKeys contains an invalid key ID: ${keyId}.`);
-        if (typeof pemValue !== "string" || !pemValue.trim().startsWith("-----BEGIN PUBLIC KEY-----")) {
+        if (typeof pemValue !== "string" || !/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\r?\n?$/.test(pemValue.trim())) {
           invalid(`release.publicKeys.${keyId} must contain an Ed25519 SPKI public key PEM.`);
         }
-        publicKeys[keyId] = pemValue;
+        try { importPublicKey(pemValue.trim()); }
+        catch { invalid(`release.publicKeys.${keyId} must contain a valid Ed25519 SPKI public key PEM.`); }
+        publicKeys[keyId] = pemValue.trim();
       }
     }
     release = {
