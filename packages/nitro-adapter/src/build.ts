@@ -1,4 +1,6 @@
-import { cp, copyFile, mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { publishGeneration } from './publication'
+import { readFileWithin } from './contained-file'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -20,7 +22,7 @@ import {
 import {
   assertRuntimeCompatible,
   createRuntimeDescriptor,
-  readRuntimeDescriptor,
+  validateRuntimeDescriptor,
   serializeRuntimeDescriptor,
 } from './runtime-descriptor'
 import type {
@@ -188,30 +190,11 @@ async function normalizeNativeSigningIdentity(
   }
 }
 
-async function replaceGeneratedPath(source: string, destination: string): Promise<void> {
-  const backup = `${destination}.previous-${process.pid}`
-  let movedPrevious = false
-  try {
-    await rm(backup, { recursive: true, force: true })
-    try {
-      await rename(destination, backup)
-      movedPrevious = true
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-    await rename(source, destination)
-    if (movedPrevious) await rm(backup, { recursive: true, force: true })
-  } catch (error) {
-    if (movedPrevious && !existsSync(destination)) await rename(backup, destination)
-    throw error
-  }
-}
-
 async function assertOutputDirectoryOutsideNativeProject(
   projectRoot: string,
   outputDirectory: string,
 ): Promise<void> {
-  const realOutputDirectory = await realpath(outputDirectory)
+  const realOutputDirectory = outputDirectory
   for (const platform of ['ios', 'android'] as const) {
     const nativeProjectPath = join(projectRoot, platform)
     if (!existsSync(nativeProjectPath)) continue
@@ -240,12 +223,14 @@ export async function buildNitroBundle(options: BuildNitroBundleOptions): Promis
   const targetRuntimePath = options.mode === 'ota'
     ? await realpath(resolve(projectRoot, options.targetRuntimePath as string))
     : undefined
-  const targetRuntime = targetRuntimePath ? await readRuntimeDescriptor(targetRuntimePath) : undefined
+  const targetRuntime = targetRuntimePath
+    ? validateRuntimeDescriptor(JSON.parse((await readFileWithin(dirname(targetRuntimePath), targetRuntimePath)).toString('utf8')))
+    : undefined
   if (targetRuntime) {
     const targetFingerprintPath = join(dirname(targetRuntimePath as string), 'runtime.fingerprint')
     let targetFingerprint: string
     try {
-      targetFingerprint = (await readFile(targetFingerprintPath, 'utf8')).trim()
+      targetFingerprint = (await readFileWithin(dirname(targetFingerprintPath), targetFingerprintPath)).toString('utf8').trim()
     } catch {
       throw new Error(`Target native runtime fingerprint sidecar is missing: ${targetFingerprintPath}.`)
     }
@@ -283,7 +268,7 @@ export async function buildNitroBundle(options: BuildNitroBundleOptions): Promis
     signing,
   )
 
-  const temporaryRoot = await mkdtemp(join(tmpdir(), 'ota-nitro-build-'))
+  const temporaryRoot = await realpath(await mkdtemp(join(tmpdir(), 'ota-nitro-build-')))
   const bytecodePath = join(temporaryRoot, 'main.hbc')
   const frameworkSourcePath = join(temporaryRoot, 'NitroUIFramework.c')
   const nativeAssetsPath = join(
@@ -301,15 +286,16 @@ export async function buildNitroBundle(options: BuildNitroBundleOptions): Promis
       project.reactCompiler,
     )
 
-    const [hermes, nativeAssetsSha256, bytecode] = await Promise.all([
+    const bytecode = await readFileWithin(temporaryRoot, bytecodePath)
+    const [hermes, nativeAssetsSha256] = await Promise.all([
       inspectHermesBuild(
         bytecodePath,
         frameworkSourcePath,
         project.toolchain.hermescPath,
         project.toolchain.shermesPath,
+        bytecode,
       ),
       hashDirectory(nativeAssetsPath, temporaryRoot),
-      readFile(bytecodePath),
     ])
 
     const runtimeDescriptor = createRuntimeDescriptor({
@@ -361,60 +347,32 @@ export async function buildNitroBundle(options: BuildNitroBundleOptions): Promis
 
     if (targetRuntime) assertRuntimeCompatible(targetRuntime, runtimeDescriptor)
 
-    if (options.mode === 'ota' && existsSync(outputDirectory)) {
-      const allowedFiles = new Set(['main.hbc', 'runtime.json', 'runtime.fingerprint'])
-      const unexpectedFiles = (await readdir(outputDirectory)).filter((name) => !allowedFiles.has(name))
-      if (unexpectedFiles.length > 0) {
-        throw new Error(`OTA output directory must be dedicated to HBC artifacts; unexpected entries: ${unexpectedFiles.join(', ')}.`)
-      }
-    }
-
-    await mkdir(outputDirectory, { recursive: true })
-    await assertOutputDirectoryOutsideNativeProject(projectRoot, outputDirectory)
-    const stagingDirectory = await mkdtemp(join(outputDirectory, '.ota-build-'))
-    const stagedBundlePath = join(stagingDirectory, 'main.hbc')
-    const stagedRuntimePath = join(stagingDirectory, 'runtime.json')
-    const stagedFingerprintPath = join(stagingDirectory, 'runtime.fingerprint')
-    const finalBundlePath = join(outputDirectory, 'main.hbc')
-    const finalRuntimePath = join(outputDirectory, 'runtime.json')
-    const finalFingerprintPath = join(outputDirectory, 'runtime.fingerprint')
-    let finalFrameworkPath: string | undefined
-    let finalAssetsPath: string | undefined
-
-    try {
-      await copyFile(bytecodePath, stagedBundlePath)
-      await writeFile(stagedRuntimePath, serializeRuntimeDescriptor(runtimeDescriptor), 'utf8')
-      await writeFile(stagedFingerprintPath, `${runtimeDescriptor.fingerprint}\n`, 'utf8')
-
+    const generation = await publishGeneration(outputDirectory, async (directory) => {
+      await writeFile(join(directory, 'main.hbc'), bytecode, { flag: 'wx' })
+      await writeFile(join(directory, 'runtime.json'), serializeRuntimeDescriptor(runtimeDescriptor), { flag: 'wx' })
+      await writeFile(join(directory, 'runtime.fingerprint'), `${runtimeDescriptor.fingerprint}\n`, { flag: 'wx' })
       if (options.mode === 'native') {
-        const stagedFrameworkPath = join(stagingDirectory, 'NitroUIFramework.c')
-        const stagedAssetsPath = join(stagingDirectory, 'native-assets')
-        await copyFile(frameworkSourcePath, stagedFrameworkPath)
-        await cp(nativeAssetsPath, stagedAssetsPath, { recursive: true })
-        finalFrameworkPath = join(outputDirectory, 'NitroUIFramework.c')
-        finalAssetsPath = join(outputDirectory, 'native-assets')
-        await replaceGeneratedPath(stagedFrameworkPath, finalFrameworkPath)
-        await replaceGeneratedPath(stagedAssetsPath, finalAssetsPath)
+        const framework = await readFileWithin(temporaryRoot, frameworkSourcePath)
+        if (sha256Ref(framework) !== hermes.frameworkSourceSha256) throw new Error('Generated framework changed before publication.')
+        await writeFile(join(directory, 'NitroUIFramework.c'), framework, { flag: 'wx' })
+        const assets = join(directory, 'native-assets')
+        await cp(nativeAssetsPath, assets, { recursive: true, errorOnExist: true, force: false })
+        if (await hashDirectory(assets, directory) !== nativeAssetsSha256) throw new Error('Generated native assets changed before publication.')
       }
+    }, (canonicalOutput) => assertOutputDirectoryOutsideNativeProject(projectRoot, canonicalOutput))
 
-      await replaceGeneratedPath(stagedBundlePath, finalBundlePath)
-      await replaceGeneratedPath(stagedRuntimePath, finalRuntimePath)
-      await replaceGeneratedPath(stagedFingerprintPath, finalFingerprintPath)
-    } finally {
-      await rm(stagingDirectory, { recursive: true, force: true })
-    }
-
-    const bundleInfo = await stat(finalBundlePath)
-    const bundleSha256 = sha256Ref(await readFile(finalBundlePath))
+    // Return paths pinned to the generation, never the mutable output alias.
     return {
-      bundlePath: finalBundlePath,
-      bundleSha256,
-      bundleSize: bundleInfo.size,
+      bundlePath: join(generation, 'main.hbc'),
+      bundleSha256: sha256Ref(bytecode),
+      bundleSize: bytecode.byteLength,
       runtimeDescriptor,
-      runtimePath: finalRuntimePath,
-      fingerprintPath: finalFingerprintPath,
-      ...(finalFrameworkPath ? { nativeFrameworkSourcePath: finalFrameworkPath } : {}),
-      ...(finalAssetsPath ? { nativeAssetsDirectory: finalAssetsPath } : {}),
+      runtimePath: join(generation, 'runtime.json'),
+      fingerprintPath: join(generation, 'runtime.fingerprint'),
+      ...(options.mode === 'native' ? {
+        nativeFrameworkSourcePath: join(generation, 'NitroUIFramework.c'),
+        nativeAssetsDirectory: join(generation, 'native-assets'),
+      } : {}),
     }
   } finally {
     await rm(temporaryRoot, { recursive: true, force: true })

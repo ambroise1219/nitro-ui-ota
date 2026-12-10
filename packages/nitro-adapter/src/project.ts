@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import { existsSync, readFileSync } from 'node:fs'
-import { readdir, readFile, realpath } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
+import { readContainedDirectory, readContainedFile, readFileWithin, snapshotChild, snapshotContainedPath, verifySnapshot, type ContainedSnapshot } from './contained-file'
 import { createHash } from 'node:crypto'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -158,11 +159,10 @@ function packageInfo(requireFrom: NodeRequire, packageName: string): { path: str
   return { path, json }
 }
 
-async function collectFiles(directory: string): Promise<Array<{ path: string; relativePath: string }>> {
-  const files: Array<{ path: string; relativePath: string }> = []
-
-  async function visit(current: string): Promise<void> {
-    const entries = await readdir(current, { withFileTypes: true })
+async function collectFiles(directory: string, root = directory): Promise<Array<{ path: string; relativePath: string; snapshot: ContainedSnapshot }>> {
+  const files: Array<{ path: string; relativePath: string; snapshot: ContainedSnapshot }> = []
+  async function visit(current: string, snapshot: ContainedSnapshot): Promise<void> {
+    const entries = await readContainedDirectory(snapshot)
     entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
     for (const entry of entries) {
       if (entry.isSymbolicLink()) {
@@ -172,31 +172,29 @@ async function collectFiles(directory: string): Promise<Array<{ path: string; re
       if (entry.isDirectory() && IGNORED_DIRECTORY_NAMES.has(entry.name)) continue
       const path = join(current, entry.name)
       if (entry.isDirectory()) {
-        await visit(path)
+        await visit(path, await snapshotChild(snapshot, path))
       } else if (entry.isFile() && entry.name !== '.DS_Store') {
-        files.push({ path, relativePath: relative(directory, path).split(sep).join('/') })
+        files.push({ path, relativePath: relative(directory, path).split(sep).join('/'), snapshot: await snapshotChild(snapshot, path) })
       }
     }
   }
-
-  await visit(directory)
+  await visit(directory, await snapshotContainedPath(root, directory))
   return files
 }
 
 export async function hashDirectory(directory: string, allowedRoot?: string): Promise<string> {
   const realDirectory = await realpath(directory)
-  if (allowedRoot) {
-    const realRoot = await realpath(allowedRoot)
-    assertContainedPath(realRoot, realDirectory, `Directory ${directory}`)
-  }
-  const files = await collectFiles(realDirectory)
+  const realRoot = allowedRoot ? await realpath(allowedRoot) : realDirectory
+  assertContainedPath(realRoot, realDirectory, `Directory ${directory}`)
+  const files = await collectFiles(realDirectory, realRoot)
   const hash = createHash('sha256')
   for (const file of files) {
     hash.update(file.relativePath)
     hash.update('\0')
-    hash.update(await readFile(file.path))
+    hash.update(await readContainedFile(file.snapshot))
     hash.update('\0')
   }
+  for (const file of files) await verifySnapshot(file.snapshot)
   return `sha256:${hash.digest('hex')}`
 }
 
@@ -243,7 +241,7 @@ export async function hashNativeProjectConfiguration(
   const realRoot = await realpath(projectRoot)
   const platformRoot = await realpath(join(realRoot, platform))
   assertContainedPath(realRoot, platformRoot, `${platform} native project`)
-  const files = (await collectFiles(platformRoot)).filter((file) => isNativeProjectFile(platform, file.relativePath))
+  const files = (await collectFiles(join(realRoot, platform), realRoot)).filter((file) => isNativeProjectFile(platform, file.relativePath))
   if (files.length === 0) throw new Error(`No native source or build configuration files were found under ${platformRoot}.`)
 
   const hash = createHash('sha256')
@@ -251,9 +249,10 @@ export async function hashNativeProjectConfiguration(
   for (const file of files) {
     hash.update(file.relativePath)
     hash.update('\0')
-    hash.update(sanitizedNativeConfiguration(file.path, await readFile(file.path)))
+    hash.update(sanitizedNativeConfiguration(file.path, await readContainedFile(file.snapshot)))
     hash.update('\0')
   }
+  for (const file of files) await verifySnapshot(file.snapshot)
   return `sha256:${hash.digest('hex')}`
 }
 
@@ -264,18 +263,19 @@ export async function detectIosSigningDefaults(projectRoot: string): Promise<{
   const realRoot = await realpath(projectRoot)
   const iosRoot = await realpath(join(realRoot, 'ios'))
   assertContainedPath(realRoot, iosRoot, 'iOS native project')
-  const files = (await collectFiles(iosRoot)).filter(
+  const files = (await collectFiles(join(realRoot, 'ios'), realRoot)).filter(
     (file) => file.relativePath.endsWith('.pbxproj') || file.relativePath.endsWith('.xcconfig'),
   )
   const teamIds = new Set<string>()
   const prefixes = new Set<string>()
   for (const file of files) {
-    const contents = await readFile(file.path, 'utf8')
+    const contents = (await readContainedFile(file.snapshot)).toString('utf8')
     for (const match of contents.matchAll(/DEVELOPMENT_TEAM\s*=\s*"?([A-Z0-9]{10})"?\s*;/g)) teamIds.add(match[1] as string)
     for (const match of contents.matchAll(/(?:APPLICATION_IDENTIFIER_PREFIX|APP_IDENTIFIER_PREFIX)\s*=\s*"?([A-Z0-9.]+)"?\s*;/g)) {
       prefixes.add(match[1] as string)
     }
   }
+  for (const file of files) await verifySnapshot(file.snapshot)
   return {
     teamIds: [...teamIds].sort(),
     applicationIdentifierPrefixes: [...prefixes].sort(),
@@ -288,15 +288,16 @@ async function readPatches(projectRoot: string): Promise<PatchDescriptor[]> {
   const realRoot = await realpath(projectRoot)
   const realPatchDirectory = await realpath(patchDirectory)
   assertContainedPath(realRoot, realPatchDirectory, 'Patches directory')
-  const files = await collectFiles(realPatchDirectory)
+  const files = await collectFiles(patchDirectory, realRoot)
   const patches: PatchDescriptor[] = []
   for (const file of files) {
-    const digest = createHash('sha256').update(await readFile(file.path)).digest('hex')
+    const digest = createHash('sha256').update(await readContainedFile(file.snapshot)).digest('hex')
     patches.push({
       path: relative(realRoot, file.path).split(sep).join('/'),
       sha256: `sha256:${digest}`,
     })
   }
+  for (const file of files) await verifySnapshot(file.snapshot)
   return patches.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)
 }
 
@@ -317,7 +318,7 @@ async function readNativeModules(projectRoot: string, platform: NitroPlatform): 
   const realRoot = await realpath(projectRoot)
   const realManifestPath = await realpath(manifestPath)
   assertContainedPath(realRoot, realManifestPath, 'Native module inventory')
-  const manifest = readJsonFile<NativePackagesManifest>(realManifestPath)
+  const manifest = JSON.parse((await readFileWithin(realRoot, manifestPath)).toString('utf8')) as NativePackagesManifest
   if (manifest.projectRoot && await realpath(manifest.projectRoot) !== realRoot) {
     throw new Error(`The native module inventory at ${manifestPath} belongs to another project root.`)
   }
@@ -339,7 +340,7 @@ async function readNativeModules(projectRoot: string, platform: NitroPlatform): 
     }
     const realPackageJsonPath = await realpath(packageJsonPath)
     assertContainedPath(directory, realPackageJsonPath, `Native module ${module.name} package.json`)
-    const packageJson = readJsonFile<PackageJson>(realPackageJsonPath)
+    const packageJson = JSON.parse((await readFileWithin(realRoot, packageJsonPath)).toString('utf8')) as PackageJson
     modules.push({
       name: module.name,
       packageName: typeof packageJson.name === 'string' ? packageJson.name : (module.wrapper ?? module.name),
@@ -381,8 +382,8 @@ export async function inspectNitroProject(
   const realAppConfigPath = await realpath(appConfigPath)
   assertContainedPath(projectRoot, realAppPackagePath, 'Application package.json')
   assertContainedPath(projectRoot, realAppConfigPath, 'Application app.json')
-  const appPackage = readJsonFile<PackageJson>(realAppPackagePath)
-  const appConfig = readJsonFile<{ entry?: string; reactCompiler?: boolean }>(realAppConfigPath)
+  const appPackage = JSON.parse((await readFileWithin(projectRoot, appPackagePath)).toString('utf8')) as PackageJson
+  const appConfig = JSON.parse((await readFileWithin(projectRoot, appConfigPath)).toString('utf8')) as { entry?: string; reactCompiler?: boolean }
   const declaredEntry = resolve(projectRoot, entryOverride ?? appConfig.entry ?? 'src/index.tsx')
   if (!existsSync(declaredEntry)) throw new Error(`NitroUI application entry does not exist: ${declaredEntry}`)
   const entry = await realpath(declaredEntry)
@@ -438,7 +439,7 @@ export async function inspectNitroProject(
 
   const realLockfilePath = await realpath(lockfilePath)
   assertContainedPath(projectRoot, realLockfilePath, 'Bun lockfile')
-  const lockfileSha256 = `sha256:${createHash('sha256').update(await readFile(realLockfilePath)).digest('hex')}`
+  const lockfileSha256 = `sha256:${createHash('sha256').update(await readFileWithin(projectRoot, lockfilePath)).digest('hex')}`
   return {
     entry,
     reactCompiler,

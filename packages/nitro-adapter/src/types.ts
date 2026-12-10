@@ -3,7 +3,7 @@ import type {
   HERMES_BUNDLE_FORMAT,
   MANIFEST_SCHEMA_VERSION,
   RUNTIME_DESCRIPTOR_SCHEMA_VERSION,
-} from './constants'
+} from './constants.js'
 
 export type NitroPlatform = 'ios' | 'android'
 
