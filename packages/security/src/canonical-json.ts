@@ -1,8 +1,8 @@
-import { createRequire } from "node:module";
+import canonicalizeModule from "canonicalize";
 
-const canonicalize = createRequire(import.meta.url)("canonicalize") as (
-  input: unknown,
-) => string | undefined;
+// canonicalize 2.x exports a CommonJS function; a static import also lets
+// Node-targeted bundlers include it rather than resolving it at runtime.
+const canonicalize = canonicalizeModule as unknown as (input: unknown) => string | undefined;
 
 export type JsonPrimitive = null | boolean | number | string;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
