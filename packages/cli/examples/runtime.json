@@ -1,35 +1,89 @@
 {
   "schemaVersion": 1,
-  "native": { "version": "1.0.0", "build": "12" },
-  "runtime": {
-    "applicationId": "com.example.app",
-    "platform": "ios",
-    "architecture": "arm64",
-    "minimumOsVersion": "17.0",
-    "buildConfiguration": "release",
-    "versions": {
-      "nitroUi": "0.3.0",
-      "nitroCore": "0.3.0",
-      "react": "19.0.0",
-      "renderer": "0.3.0",
-      "navigation": "0.3.0",
-      "nativeModules": { "ExampleNativeModule": "1.0.0" }
-    },
-    "frameworkId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "hermes": {
-      "version": "260318099.0.0",
-      "compilerHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "bytecodeVersion": "100",
-      "flags": ["-O"]
-    },
-    "bundler": {
-      "configHash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-      "plugins": ["nitro-ui-bundler"],
-      "lockfileHash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-      "patchesHash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-    },
-    "assets": { "resolverVersion": 1 },
-    "manifestFormatVersion": 1
+  "application": {
+    "id": "fixture-app",
+    "bundleIdentifier": "com.example.fixture"
   },
-  "runtimeFingerprint": "sha256:58d40b7a6206e367e59a026f45ca711919123c3a06402941156e033f87916fd8"
+  "platform": {
+    "os": "ios",
+    "architectures": [
+      "arm64"
+    ],
+    "minimumOsVersion": "16.0"
+  },
+  "nativeBuild": {
+    "version": "1.2.3",
+    "build": "42",
+    "configurationSha256": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+    "signing": {
+      "profile": "development",
+      "teamId": null,
+      "applicationIdentifierPrefix": null,
+      "packageName": null,
+      "certificateSha256": null
+    }
+  },
+  "runtime": {
+    "bundleFormat": "hermes-hbc-v1",
+    "nitroUI": {
+      "cliVersion": "0.3.0",
+      "bundlerVersion": "0.3.0",
+      "coreVersion": "0.3.0",
+      "runtimeVersion": "0.3.0",
+      "rendererVersion": "0.3.0",
+      "navigationVersion": "0.3.0",
+      "layoutVersion": "0.3.0",
+      "layoutProviderVersion": "0.3.0",
+      "networkingVersion": "0.3.0",
+      "hermesPackageVersion": "0.3.0"
+    },
+    "reactVersion": "19.3.0",
+    "nativeModules": [
+      {
+        "name": "CameraModule",
+        "packageName": "@example/camera",
+        "version": "2.1.0",
+        "sourceSha256": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+      }
+    ],
+    "hermes": {
+      "frameworkId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "frameworkSourceSha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "compilerVersion": "260318099.0.0",
+      "compilerSha256": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "bytecodeVersion": 100,
+      "compilerFlags": [
+        "-O",
+        "-g0",
+        "-emit-binary"
+      ],
+      "staticCompilerVersion": "Static Hermes JS Compiler v0.0",
+      "staticCompilerSha256": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "staticCompilerFlags": [
+        "-O",
+        "-g0",
+        "-w",
+        "-emit-c"
+      ]
+    },
+    "build": {
+      "packageManager": "bun@1.4.5",
+      "bunVersion": "1.4.5",
+      "lockfileSha256": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "patches": [],
+      "plugins": [
+        "nitro-ui-bundler/inlinePlatform",
+        "nitro-ui-bundler/nativeAssets"
+      ],
+      "reactCompiler": true
+    },
+    "assets": {
+      "resolverVersion": 1,
+      "nativeAssetsSha256": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+    },
+    "manifest": {
+      "schemaVersion": 1
+    }
+  },
+  "fingerprint": "sha256:68d6727ceda2a3993f870aa0a44352974a9036831f834d2481004f32473bfe7f"
 }

@@ -9,7 +9,7 @@ export interface CliConfig {
   version: 1;
   defaults?: { app?: string; platform?: Platform; environment?: string; channel?: string };
   runtime?: { descriptor?: string };
-  release?: { directory?: string };
+  release?: { directory?: string; publicKeys?: Record<string, string> };
 }
 
 export interface LoadedConfig {
@@ -67,8 +67,23 @@ export function validateConfig(value: unknown): CliConfig {
   let release: CliConfig["release"];
   if (value.release !== undefined) {
     if (!isRecord(value.release)) invalid("release must be an object.");
-    assertAllowedKeys(value.release, ["directory"], "release");
-    release = { directory: optionalString(value.release.directory, "release.directory") };
+    assertAllowedKeys(value.release, ["directory", "publicKeys"], "release");
+    let publicKeys: Record<string, string> | undefined;
+    if (value.release.publicKeys !== undefined) {
+      if (!isRecord(value.release.publicKeys)) invalid("release.publicKeys must be an object mapping key IDs to Ed25519 SPKI public PEM keys.");
+      publicKeys = {};
+      for (const [keyId, pemValue] of Object.entries(value.release.publicKeys)) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(keyId)) invalid(`release.publicKeys contains an invalid key ID: ${keyId}.`);
+        if (typeof pemValue !== "string" || !pemValue.trim().startsWith("-----BEGIN PUBLIC KEY-----")) {
+          invalid(`release.publicKeys.${keyId} must contain an Ed25519 SPKI public key PEM.`);
+        }
+        publicKeys[keyId] = pemValue;
+      }
+    }
+    release = {
+      directory: optionalString(value.release.directory, "release.directory"),
+      publicKeys,
+    };
   }
 
   return { version: 1, defaults, runtime, release };

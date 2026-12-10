@@ -2,13 +2,17 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, type AddressInfo } from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, mkdtemp, mkdir, open, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
+import { generateKeyPairSync } from "node:crypto";
+import { canonicalizeJson, hashBytes, signPayload } from "@ota/security";
+import { createRuntimeDescriptor, type RuntimeDescriptor } from "@ota/nitroui-adapter";
 import { runCli, type CliRuntime } from "../src/cli.js";
 import { parseJsonUniqueKeys } from "../src/json.js";
-import { canonicalize, fingerprintRuntime } from "../src/runtime-descriptor.js";
+import { hashOpenedArtifact } from "../src/release.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -36,16 +40,42 @@ function jsonOutput(io: ReturnType<typeof runtime>): Record<string, unknown> {
   return JSON.parse(io.stdoutLines.join("")) as Record<string, unknown>;
 }
 
-function sampleRuntimeDescriptor(): Record<string, unknown> {
-  const runtimeData = {
-    applicationId: "com.example.app", platform: "ios", architecture: "arm64", minimumOsVersion: "17.0", buildConfiguration: "release",
-    versions: { nitroUi: "0.3.0", nitroCore: "0.3.0", react: "19.0.0", renderer: "0.3.0", navigation: "0.3.0", nativeModules: { ExampleModule: "1.0.0" } },
-    frameworkId: `sha256:${"a".repeat(64)}`,
-    hermes: { version: "260318099.0.0", compilerHash: `sha256:${"b".repeat(64)}`, bytecodeVersion: "100", flags: ["-O"] },
-    bundler: { configHash: `sha256:${"c".repeat(64)}`, plugins: ["nitro-ui-bundler"], lockfileHash: `sha256:${"d".repeat(64)}`, patchesHash: `sha256:${"e".repeat(64)}` },
-    assets: { resolverVersion: 1 }, manifestFormatVersion: 1,
+const runtimeInput = JSON.parse(readFileSync(new URL("../../nitro-adapter/test/fixtures/runtime-input.json", import.meta.url), "utf8")) as Omit<RuntimeDescriptor, "fingerprint">;
+
+function sampleRuntimeDescriptor(): RuntimeDescriptor {
+  return createRuntimeDescriptor(runtimeInput);
+}
+
+function signedRelease(artifact: Buffer) {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const digest = hashBytes(artifact);
+  const keyId = "release-key-test";
+  const payload = {
+    schemaVersion: 1,
+    releaseId: "rel_example123",
+    application: { publicId: "app_pub_1234567890abcdef", platform: "ios" },
+    runtime: {
+      fingerprint: `sha256:${"a".repeat(64)}`,
+      bundleFormat: "hermes-hbc-v1",
+      frameworkId: `sha256:${"b".repeat(64)}`,
+    },
+    artifacts: [{
+      artifactId: `sha256:${digest.sha256}`,
+      kind: "bundle",
+      sha256: digest.sha256,
+      size: digest.size,
+      contentType: "application/vnd.hermes.bytecode",
+      path: `sha256/${digest.sha256.slice(0, 2)}/${digest.sha256}`,
+    }],
+    createdAt: "2026-12-10T12:00:00Z",
+    source: { commit: "deadbeef", buildId: "build-1" },
+    keyId,
   };
-  return { schemaVersion: 1, native: { version: "1.0.0", build: "12" }, runtime: runtimeData, runtimeFingerprint: fingerprintRuntime(runtimeData) };
+  return {
+    manifest: { ...payload, signature: signPayload(payload, keyId, privateKey) },
+    publicKeys: { [keyId]: publicKey.export({ type: "spki", format: "pem" }).toString() },
+    artifactPath: payload.artifacts[0]!.path,
+  };
 }
 
 describe("ota CLI", () => {
@@ -79,6 +109,9 @@ describe("ota CLI", () => {
     expect(await runCli(["release", "publish"], io)).toBe(2);
     expect(io.stderrLines.join("")).toContain("UNSUPPORTED_COMMAND");
     expect(io.stderrLines.join("")).toContain("Admin API workflow is not ready");
+    const runtimeRegistration = runtime();
+    expect(await runCli(["runtime", "register", "./runtime.json"], runtimeRegistration)).toBe(2);
+    expect(runtimeRegistration.stderrLines.join("")).toContain("UNSUPPORTED_COMMAND");
   });
 
   it("lists applications and emits a stable JSON envelope", async () => {
@@ -97,6 +130,66 @@ describe("ota CLI", () => {
     expect(authorization).toBe("Bearer secret-token");
     expect(jsonOutput(io).ok).toBe(true);
     expect(JSON.stringify(jsonOutput(io))).not.toContain("secret-token");
+  });
+
+  it("lists projects using the implemented Control Plane endpoint", async () => {
+    let requestUrl = "";
+    const io = runtime({
+      env: { OTA_API_URL: "https://ota.example.test", OTA_TOKEN: "project-token" },
+      fetch: (async (input) => {
+        requestUrl = String(input);
+        return new Response(JSON.stringify({ data: [{ id: "project-1", name: "Mobile", slug: "mobile", createdAt: "2026-12-10T12:00:00Z" }], nextCursor: null }), { status: 200 });
+      }) as typeof fetch,
+    });
+    expect(await runCli(["projects", "list", "--json"], io)).toBe(0);
+    expect(requestUrl).toBe("https://ota.example.test/api/v1/admin/projects?limit=100");
+    expect(JSON.stringify(jsonOutput(io))).toContain('"slug":"mobile"');
+  });
+
+  it("creates a project using the implemented Control Plane endpoint", async () => {
+    let requestUrl = "";
+    let requestBody: unknown;
+    const io = runtime({
+      env: { OTA_API_URL: "https://ota.example.test", OTA_TOKEN: "project-token" },
+      fetch: (async (input, init) => {
+        requestUrl = String(input);
+        requestBody = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({ id: "project-2", name: "Mobile", slug: "mobile" }), { status: 201 });
+      }) as typeof fetch,
+    });
+    expect(await runCli(["projects", "create", "Mobile", "mobile", "--json"], io)).toBe(0);
+    expect(requestUrl).toBe("https://ota.example.test/api/v1/admin/projects");
+    expect(requestBody).toEqual({ name: "Mobile", slug: "mobile" });
+    expect(JSON.stringify(jsonOutput(io))).toContain('"id":"project-2"');
+  });
+
+  it("creates an application from a strict specification matching the Control Plane schema", async () => {
+    const cwd = await temporaryDirectory();
+    const specification = {
+      projectId: "123e4567-e89b-42d3-a456-426614174000",
+      name: "Juridicto",
+      slug: "juridicto",
+      platforms: [
+        { platform: "ios", applicationIdentifier: "com.example.juridicto", attestationConfig: { teamId: "ABCDE12345", appAttestEnvironment: "production" } },
+        { platform: "android", applicationIdentifier: "com.example.juridicto", attestationConfig: { signingCertificateSha256: "a".repeat(64) } },
+      ],
+    };
+    await writeFile(join(cwd, "application.json"), JSON.stringify(specification));
+    let requestUrl = "";
+    let requestBody: unknown;
+    const io = runtime({
+      cwd,
+      env: { OTA_API_URL: "https://ota.example.test", OTA_TOKEN: "app-token" },
+      fetch: (async (input, init) => {
+        requestUrl = String(input);
+        requestBody = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({ id: "app-1", projectId: specification.projectId, publicId: "app_pub_1234567890abcdef", name: "Juridicto", slug: "juridicto", platforms: ["ios", "android"] }), { status: 201 });
+      }) as typeof fetch,
+    });
+    expect(await runCli(["apps", "create", "application.json", "--json"], io)).toBe(0);
+    expect(requestUrl).toBe("https://ota.example.test/api/v1/admin/applications");
+    expect(requestBody).toEqual(specification);
+    expect(JSON.stringify(jsonOutput(io))).toContain("app_pub_1234567890abcdef");
   });
 
   it("redacts a token echoed by an API error", async () => {
@@ -146,25 +239,40 @@ describe("ota CLI", () => {
     await writeFile(path, JSON.stringify(descriptor));
     const io = runtime({ cwd });
     expect(await runCli(["runtime", "inspect", path, "--json"], io)).toBe(0);
-    expect(JSON.stringify(jsonOutput(io))).toContain(String(descriptor.runtimeFingerprint));
+    expect(JSON.stringify(jsonOutput(io))).toContain(String(descriptor.fingerprint));
+    expect(JSON.stringify(jsonOutput(io))).toContain("com.example.fixture");
   });
 
   it("rejects a runtime fingerprint mismatch", async () => {
     const cwd = await temporaryDirectory();
     const descriptor = sampleRuntimeDescriptor();
-    descriptor.runtimeFingerprint = `sha256:${"f".repeat(64)}`;
+    descriptor.fingerprint = `sha256:${"f".repeat(64)}`;
     const path = join(cwd, "runtime.json");
     await writeFile(path, JSON.stringify(descriptor));
     const io = runtime({ cwd });
     expect(await runCli(["runtime", "inspect", path, "--json"], io)).toBe(9);
     expect(JSON.stringify(jsonOutput(io))).toContain("RUNTIME_DESCRIPTOR_INVALID");
+  });
+
+  it("rejects the retired CLI-only runtime descriptor shape", async () => {
+    const cwd = await temporaryDirectory();
+    const path = join(cwd, "runtime.json");
+    await writeFile(path, JSON.stringify({
+      schemaVersion: 1,
+      applicationId: "com.example.app",
+      platform: "ios",
+      architecture: "arm64",
+      runtimeFingerprint: `sha256:${"a".repeat(64)}`,
+    }));
+    const io = runtime({ cwd });
+    expect(await runCli(["runtime", "inspect", path, "--json"], io)).toBe(9);
+    expect(JSON.stringify(jsonOutput(io))).toContain("Runtime descriptor application identity is incomplete");
   });
 
   it("detects changes to nested runtime fields", async () => {
     const cwd = await temporaryDirectory();
     const descriptor = sampleRuntimeDescriptor();
-    const runtimeData = descriptor.runtime as Record<string, unknown>;
-    runtimeData.versions = { ...(runtimeData.versions as Record<string, unknown>), nitroUi: "0.4.0" };
+    descriptor.runtime.nitroUI.cliVersion = "0.4.0";
     const path = join(cwd, "runtime.json");
     await writeFile(path, JSON.stringify(descriptor));
     const io = runtime({ cwd });
@@ -172,58 +280,118 @@ describe("ota CLI", () => {
     expect(JSON.stringify(jsonOutput(io))).toContain("RUNTIME_DESCRIPTOR_INVALID");
   });
 
-  it("rejects lone UTF-16 surrogates and non-JSON values during JCS canonicalization", () => {
-    expect(() => canonicalize({ architecture: String.fromCharCode(0xd800) })).toThrow("lone UTF-16 surrogate");
-    expect(() => canonicalize({ architecture: "valid", nested: undefined })).toThrow("cannot be canonicalized");
+  it("uses the shared JCS canonicalizer and rejects duplicate JSON keys", () => {
+    expect(() => canonicalizeJson({ architecture: String.fromCharCode(0xd800) })).toThrow("unpaired UTF-16 surrogate");
+    expect(() => canonicalizeJson({ architecture: "valid", nested: undefined })).toThrow("not valid JSON");
     expect(() => parseJsonUniqueKeys('{"runtime":1,"runtime":2}')).toThrow("duplicate key");
   });
 
-  it("validates local release artifacts and detects hash mismatches", async () => {
+  it("verifies the signed protocol v1 release manifest and hashes its content-addressed artifact", async () => {
     const cwd = await temporaryDirectory();
     const releaseDirectory = join(cwd, "release");
-    await mkdir(releaseDirectory);
     const artifact = Buffer.from("example HBC bytes");
-    await writeFile(join(releaseDirectory, "bundle.hbc"), artifact);
-    const sha256 = createHash("sha256").update(artifact).digest("hex");
-    const manifest = {
-      schemaVersion: 1, releaseId: "rel_example", application: { publicId: "app_public_example", platform: "ios" },
-      runtime: { fingerprint: `sha256:${"a".repeat(64)}`, bundleFormat: "hermes-hbc-v1", frameworkId: `sha256:${"b".repeat(64)}` },
-      artifacts: [{ artifactId: `sha256:${sha256}`, kind: "bundle", sha256, size: artifact.length, contentType: "application/vnd.hermes.bytecode", file: "bundle.hbc" }],
-    };
-    const manifestPath = join(releaseDirectory, "manifest.json");
-    await writeFile(manifestPath, JSON.stringify(manifest));
+    const signed = signedRelease(artifact);
+    const artifactPath = join(releaseDirectory, signed.artifactPath);
+    await mkdir(dirname(artifactPath), { recursive: true });
+    await writeFile(artifactPath, artifact);
+    await writeFile(join(releaseDirectory, "manifest.json"), JSON.stringify(signed.manifest));
+    await writeFile(join(cwd, "ota.config.json"), JSON.stringify({ version: 1, release: { publicKeys: signed.publicKeys } }));
     const valid = runtime({ cwd });
     expect(await runCli(["release", "validate", releaseDirectory, "--json"], valid)).toBe(0);
     expect(JSON.stringify(jsonOutput(valid))).toContain('"verified":true');
+    expect(JSON.stringify(jsonOutput(valid))).toContain('"signature":"verified"');
 
-    manifest.artifacts[0]!.sha256 = "0".repeat(64);
-    manifest.artifacts[0]!.artifactId = `sha256:${"0".repeat(64)}`;
-    await writeFile(manifestPath, JSON.stringify(manifest));
+    await writeFile(artifactPath, Buffer.from("tampered HBC bytes"));
     const invalid = runtime({ cwd });
     expect(await runCli(["release", "validate", releaseDirectory, "--json"], invalid)).toBe(9);
-    expect(JSON.stringify(jsonOutput(invalid))).toContain("RELEASE_INVALID");
+    expect(JSON.stringify(jsonOutput(invalid))).toContain("Artifact size mismatch");
   });
 
-  it("rejects release artifacts that resolve outside the release directory", async () => {
+  it("rejects a modified manifest and untrusted release signing keys", async () => {
     const cwd = await temporaryDirectory();
     const releaseDirectory = join(cwd, "release");
     await mkdir(releaseDirectory);
-    const outsidePath = join(cwd, "outside.hbc");
-    const artifact = Buffer.from("outside artifact");
-    await writeFile(outsidePath, artifact);
-    await symlink(outsidePath, join(releaseDirectory, "linked.hbc"));
-    const sha256 = createHash("sha256").update(artifact).digest("hex");
-    const manifest = {
-      schemaVersion: 1,
-      releaseId: "rel_symlink",
-      application: { publicId: "app_public_example", platform: "ios" },
-      runtime: { fingerprint: `sha256:${"a".repeat(64)}`, bundleFormat: "hermes-hbc-v1", frameworkId: `sha256:${"b".repeat(64)}` },
-      artifacts: [{ artifactId: `sha256:${sha256}`, kind: "bundle", sha256, size: artifact.length, contentType: "application/vnd.hermes.bytecode", file: "linked.hbc" }],
-    };
+    const artifact = Buffer.from("signed bundle");
+    const signed = signedRelease(artifact);
+    const artifactPath = join(releaseDirectory, signed.artifactPath);
+    await mkdir(dirname(artifactPath), { recursive: true });
+    await writeFile(artifactPath, artifact);
+    const manifest = { ...signed.manifest, releaseId: "rel_modified123" };
     await writeFile(join(releaseDirectory, "manifest.json"), JSON.stringify(manifest));
+    await writeFile(join(cwd, "ota.config.json"), JSON.stringify({ version: 1, release: { publicKeys: signed.publicKeys } }));
+    const modified = runtime({ cwd });
+    expect(await runCli(["release", "validate", releaseDirectory, "--json"], modified)).toBe(9);
+    expect(JSON.stringify(jsonOutput(modified))).toContain("signature is invalid");
+
+    const unknownKey = runtime({
+      cwd,
+      env: {},
+    });
+    await writeFile(join(releaseDirectory, "manifest.json"), JSON.stringify(signed.manifest));
+    await writeFile(join(cwd, "ota.config.json"), JSON.stringify({ version: 1, release: { publicKeys: { "other-release-key": signed.publicKeys["release-key-test"] } } }));
+    expect(await runCli(["release", "validate", releaseDirectory, "--json"], unknownKey)).toBe(9);
+    expect(JSON.stringify(jsonOutput(unknownKey))).toContain("keyId is not trusted");
+  });
+
+  it("rejects missing keys, private keys and artifact symlinks outside the release directory", async () => {
+    const cwd = await temporaryDirectory();
+    const releaseDirectory = join(cwd, "release");
+    await mkdir(releaseDirectory);
+    const artifact = Buffer.from("outside artifact");
+    const signed = signedRelease(artifact);
+    const artifactPath = join(releaseDirectory, signed.artifactPath);
+    await mkdir(dirname(artifactPath), { recursive: true });
+    const outsidePath = join(cwd, "outside.hbc");
+    await writeFile(outsidePath, artifact);
+    await symlink(outsidePath, artifactPath);
+    await writeFile(join(releaseDirectory, "manifest.json"), JSON.stringify(signed.manifest));
+
+    const noKeys = runtime({ cwd });
+    expect(await runCli(["release", "validate", releaseDirectory, "--json"], noKeys)).toBe(9);
+    expect(JSON.stringify(jsonOutput(noKeys))).toContain("release.publicKeys");
+
+    const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    await writeFile(join(cwd, "ota.config.json"), JSON.stringify({ version: 1, release: { publicKeys: { "release-key-test": privateKey } } }));
+    const privateKeyConfig = runtime({ cwd });
+    expect(await runCli(["release", "validate", releaseDirectory, "--json"], privateKeyConfig)).toBe(3);
+    expect(JSON.stringify(jsonOutput(privateKeyConfig))).toContain("SPKI public key PEM");
+
+    await writeFile(join(cwd, "ota.config.json"), JSON.stringify({ version: 1, release: { publicKeys: signed.publicKeys } }));
+    const symlinked = runtime({ cwd });
+    expect(await runCli(["release", "validate", releaseDirectory, "--json"], symlinked)).toBe(9);
+    expect(JSON.stringify(jsonOutput(symlinked))).toContain("resolves outside the release directory");
+  });
+
+  it("requires a detached signature on every release manifest", async () => {
+    const cwd = await temporaryDirectory();
+    const releaseDirectory = join(cwd, "release");
+    await mkdir(releaseDirectory);
+    const signed = signedRelease(Buffer.from("signed bundle"));
+    const { signature: _signature, ...unsignedManifest } = signed.manifest;
+    await writeFile(join(releaseDirectory, "manifest.json"), JSON.stringify(unsignedManifest));
+    await writeFile(join(cwd, "ota.config.json"), JSON.stringify({ version: 1, release: { publicKeys: signed.publicKeys } }));
     const io = runtime({ cwd });
     expect(await runCli(["release", "validate", releaseDirectory, "--json"], io)).toBe(9);
-    expect(JSON.stringify(jsonOutput(io))).toContain("RELEASE_INVALID");
+    expect(JSON.stringify(jsonOutput(io))).toContain("detached signature");
+  });
+
+  it("hashes the already-opened artifact descriptor after its path is replaced", async () => {
+    const cwd = await temporaryDirectory();
+    const path = join(cwd, "artifact.hbc");
+    const movedPath = join(cwd, "artifact-original.hbc");
+    const original = Buffer.from("the inode that was opened and fstat'd");
+    await writeFile(path, original);
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const info = await handle.stat();
+      await rename(path, movedPath);
+      await writeFile(path, Buffer.from("replacement file at the original path"));
+      const digest = await hashOpenedArtifact(handle, info.size);
+      expect(digest.size).toBe(original.byteLength);
+      expect(digest.sha256).toBe(hashBytes(original).sha256);
+    } finally {
+      await handle.close();
+    }
   });
 
   it("doctor reports missing environment requirements without exposing values", async () => {
