@@ -1,0 +1,225 @@
+diff --git a/Sources/NitroUIRuntime/NitroBundlePathResolver.swift b/Sources/NitroUIRuntime/NitroBundlePathResolver.swift
+new file mode 100644
+index 0000000..12d18f0
+--- /dev/null
++++ b/Sources/NitroUIRuntime/NitroBundlePathResolver.swift
+@@ -0,0 +1,19 @@
++import Foundation
++
++enum NitroBundlePathResolver {
++  static func resolveAllowedOTAFile(_ candidate: URL, in otaDirectory: URL, appPrivateDirectory: URL) -> URL? {
++    guard candidate.isFileURL, otaDirectory.isFileURL, appPrivateDirectory.isFileURL else { return nil }
++    let appRoot = appPrivateDirectory.standardizedFileURL.resolvingSymlinksInPath().path
++    let otaRoot = otaDirectory.standardizedFileURL.resolvingSymlinksInPath().path
++    let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
++    guard isDescendant(otaRoot, of: appRoot), isDescendant(resolved.path, of: otaRoot),
++          let attributes = try? FileManager.default.attributesOfItem(atPath: resolved.path),
++          attributes[.type] as? FileAttributeType == .typeRegular else { return nil }
++    return resolved
++  }
++
++  private static func isDescendant(_ path: String, of root: String) -> Bool {
++    let prefix = root.hasSuffix("/") ? root : root + "/"
++    return path.hasPrefix(prefix)
++  }
++}
+diff --git a/Sources/NitroUIRuntime/NitroBundleResolver.swift b/Sources/NitroUIRuntime/NitroBundleResolver.swift
+new file mode 100644
+index 0000000..30e4571
+--- /dev/null
++++ b/Sources/NitroUIRuntime/NitroBundleResolver.swift
+@@ -0,0 +1,8 @@
++public import Foundation
++
++/// Supplies an optional production OTA bundle and confirms its first successful root mount.
++@MainActor
++public protocol NitroBundleResolver: AnyObject {
++  func resolveBundleURL(in otaDirectory: URL) throws -> URL?
++  func didMountFirstRoot(bundleURL: URL)
++}
+diff --git a/Sources/NitroUIRuntime/NitroUIAppDelegate.swift b/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
+index 93dd014..f22e27a 100644
+--- a/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
++++ b/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
+@@ -4,7 +4,10 @@ public import UIKit
+ /// Runs the app's JavaScript and reloads it in a new runtime.
+ open class NitroUIAppDelegate: UIResponder, UIApplicationDelegate, @MainActor RuntimeReloadableAppDelegate {
+   public static var devLoader: (any DevLoader)?
++  public static var bundleResolver: (any NitroBundleResolver)?
+   private lazy var runtime = JSRuntime()
++  private var activeBundleURL: URL?
++  private var didConfirmActiveBundle = false
+ 
+   open func application(
+     _ application: UIApplication,
+@@ -62,11 +65,47 @@ open class NitroUIAppDelegate: UIResponder, UIApplicationDelegate, @MainActor Ru
+     #else
+     let file = "main.hbc"
+     #endif
+-    let url = Bundle.main.bundleURL.appendingPathComponent(file)
++    let embeddedURL = Bundle.main.bundleURL.appendingPathComponent(file)
++    let url = resolveBundleURL(fallback: embeddedURL)
++    didConfirmActiveBundle = false
++    activeBundleURL = url
+     do {
+       _ = try runtime.runJavaScript(fromFileURL: url, sourceURL: url)
+     } catch {
+-      fatalError("Could not start NitroUI: \(error)")
++      guard url != embeddedURL else {
++        fatalError("Could not start NitroUI from the embedded bundle: \(error)")
++      }
++      runtime = JSRuntime()
++      activeBundleURL = embeddedURL
++      do {
++        _ = try runtime.runJavaScript(fromFileURL: embeddedURL, sourceURL: embeddedURL)
++      } catch {
++        fatalError("Could not start NitroUI from the OTA or embedded bundle: \(error)")
++      }
++    }
++  }
++
++  private func resolveBundleURL(fallback: URL) -> URL {
++    guard let resolver = Self.bundleResolver,
++          let appSupportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
++      return fallback
+     }
++    let otaDirectory = appSupportDirectory.appendingPathComponent("NitroUI/OTA", isDirectory: true)
++    do {
++      try FileManager.default.createDirectory(at: otaDirectory, withIntermediateDirectories: true)
++      guard let candidate = try resolver.resolveBundleURL(in: otaDirectory),
++            let resolved = NitroBundlePathResolver.resolveAllowedOTAFile(candidate, in: otaDirectory, appPrivateDirectory: appSupportDirectory) else {
++        return fallback
++      }
++      return resolved
++    } catch {
++      return fallback
++    }
++  }
++
++  func didMountFirstRoot() {
++    guard !didConfirmActiveBundle, let activeBundleURL else { return }
++    didConfirmActiveBundle = true
++    Self.bundleResolver?.didMountFirstRoot(bundleURL: activeBundleURL)
+   }
+ }
+diff --git a/Sources/NitroUIRuntime/NitroUISceneDelegate.swift b/Sources/NitroUIRuntime/NitroUISceneDelegate.swift
+index fa0ca59..ff83d75 100644
+--- a/Sources/NitroUIRuntime/NitroUISceneDelegate.swift
++++ b/Sources/NitroUIRuntime/NitroUISceneDelegate.swift
+@@ -33,6 +33,7 @@ open class NitroUISceneDelegate: UIResponder, UIWindowSceneDelegate {
+       let window = try RegisterRootCallback.onSceneCreated(scene)
+       window.makeKeyAndVisible()
+       self.window = window
++      (UIApplication.shared.delegate as? NitroUIAppDelegate)?.didMountFirstRoot()
+     } catch {
+       fatalError("Could not mount NitroUI: \(error)")
+     }
+diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt b/android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt
+index 33461cb..e6e0240 100644
+--- a/android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt
++++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt
+@@ -13,11 +13,14 @@ import androidx.lifecycle.LifecycleEventObserver
+ import androidx.lifecycle.ViewModelProvider
+ import com.margelo.nitro.renderer.AndroidHost
+ import com.margelo.nitro.renderer.HybridApplication
++import java.io.File
+ 
+ /** Hosts a JS application whose runtime survives Activity recreation. */
+ open class NitroActivity : AppCompatActivity() {
+   internal lateinit var session: NitroSession
+   protected open val bundleAsset = "main.js"
++  protected open fun resolveBundleFile(): File = filesDir.resolve(bundleAsset)
++  protected open fun onBundleReady(bundleFile: File) {}
+   private val reloadOnStart = LifecycleEventObserver { _, event ->
+     if (event == Lifecycle.Event.ON_START) reload()
+   }
+@@ -58,16 +61,41 @@ open class NitroActivity : AppCompatActivity() {
+ 
+   private fun startBundled() {
+     session.close()
+-    val source = filesDir.resolve(bundleAsset)
+-    assets.open(bundleAsset).use { input ->
+-      source.outputStream().use { output -> input.copyTo(output) }
+-    }
+-    val runtime = JSRuntime(this)
++    val embeddedBundle = copyEmbeddedBundleAsset()
++    val source = runCatching { resolveBundleFile() }.getOrNull()
++      ?.let { NitroBundlePathResolver.resolveAllowedBundle(it, filesDir.resolve("ota"), filesDir, embeddedBundle) }
++      ?: embeddedBundle
++    val selectedIsEmbedded = source == embeddedBundle
++    var runtime = JSRuntime(this)
+     session.runtime = runtime
+-    runtime.evaluateFile(source.absolutePath)
++    var activeBundle = source
++    try {
++      runtime.evaluateFile(source.absolutePath)
++    } catch (error: Exception) {
++      runtime.close()
++      if (selectedIsEmbedded) throw error
++      activeBundle = embeddedBundle
++      runtime = JSRuntime(this)
++      session.runtime = runtime
++      runtime.evaluateFile(embeddedBundle.absolutePath)
++    }
+     val window = HybridApplication.createWindow()
+     session.window = window
+     window.makeKeyAndVisible()
++    runCatching { onBundleReady(activeBundle) }
++  }
++
++  private fun copyEmbeddedBundleAsset(): File {
++    val source = filesDir.resolve(bundleAsset)
++    check(NitroBundlePathResolver.isAppPrivatePath(source, filesDir)) {
++      "The embedded NitroUI bundle must be stored inside the app-private files directory."
++    }
++    val canonical = source.canonicalFile
++    canonical.parentFile?.mkdirs()
++    assets.open(bundleAsset).use { input ->
++      canonical.outputStream().use { output -> input.copyTo(output) }
++    }
++    return canonical
+   }
+ 
+   private fun reload() {
+diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroBundlePathResolver.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroBundlePathResolver.java
+new file mode 100644
+index 0000000..cd688a6
+--- /dev/null
++++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroBundlePathResolver.java
+@@ -0,0 +1,36 @@
++package com.margelo.nitroui.runtime;
++
++import java.io.File;
++import java.io.IOException;
++
++final class NitroBundlePathResolver {
++  private NitroBundlePathResolver() {}
++
++  static boolean isAppPrivatePath(File candidate, File appPrivateDirectory) {
++    try {
++      return isDescendant(candidate.getCanonicalPath(), appPrivateDirectory.getCanonicalPath());
++    } catch (IOException exception) {
++      return false;
++    }
++  }
++
++  static File resolveAllowedBundle(File candidate, File otaDirectory, File appPrivateDirectory, File embeddedBundle) {
++    try {
++      if (!candidate.isFile()) return null;
++      String appRoot = appPrivateDirectory.getCanonicalPath();
++      String candidatePath = candidate.getCanonicalPath();
++      String embeddedPath = embeddedBundle.getCanonicalPath();
++      if (!isDescendant(embeddedPath, appRoot)) return null;
++      if (candidatePath.equals(embeddedPath)) return new File(candidatePath);
++      String otaRoot = otaDirectory.getCanonicalPath();
++      return isDescendant(otaRoot, appRoot) && isDescendant(candidatePath, otaRoot) ? new File(candidatePath) : null;
++    } catch (IOException exception) {
++      return null;
++    }
++  }
++
++  private static boolean isDescendant(String path, String root) {
++    String prefix = root.endsWith(File.separator) ? root : root + File.separator;
++    return path.startsWith(prefix);
++  }
++}
