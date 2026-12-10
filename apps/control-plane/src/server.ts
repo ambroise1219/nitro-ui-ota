@@ -9,7 +9,7 @@ import {
   ChangeClassSchema,
   DistributionProfileSchema,
   DetachedSignatureSchema,
-  ReleaseManifestSchema,
+  SignedReleaseManifestSchema,
   RuntimeDescriptorSchema,
   UpdateCheckRequestSchema,
   UpdateCheckResponseSchema,
@@ -33,6 +33,8 @@ import { databaseReadiness, withTenantTransaction } from "./db.js";
 import { PostgresRateLimiter, type RateLimiter } from "./rate-limit.js";
 import type { DistributionPolicyEvaluator } from "./policy.js";
 import { computeRuntimeDescriptorFingerprint, type UpdateDeliveryDependencies, type VerifiedRuntimeDescriptor } from "./signing.js";
+import { registerReleaseLifecycle } from "./release-lifecycle.js";
+import type { ArtifactStore } from "@ota/storage";
 
 interface ServerDependencies extends UpdateDeliveryDependencies {
   pool: Pool;
@@ -43,6 +45,7 @@ interface ServerDependencies extends UpdateDeliveryDependencies {
   clientAttestationRegistrationVerifier?: ClientAttestationRegistrationVerifier;
   rateLimiter?: RateLimiter;
   distributionPolicyEvaluator?: DistributionPolicyEvaluator;
+  artifactStore?: ArtifactStore;
 }
 
 interface Cursor {
@@ -107,14 +110,13 @@ const CreateRuntimeSchema = {
   properties: {
     descriptor: {
       type: "object",
-      additionalProperties: true,
-      required: ["schemaVersion", "applicationId", "platform", "bundleFormat", "frameworkId", "signature"],
+      additionalProperties: false,
+      required: ["schemaVersion", "applicationId", "runtime", "keyId", "signature"],
       properties: {
         schemaVersion: { const: 1 },
         applicationId: { type: "string", format: "uuid" },
-        platform: { type: "string", enum: ["ios", "android"] },
-        bundleFormat: { type: "string", minLength: 1, maxLength: 80 },
-        frameworkId: { type: "string", pattern: "^sha256:[a-f0-9]{64}$" },
+        runtime: { type: "object", additionalProperties: true },
+        keyId: { type: "string", minLength: 1, maxLength: 128 },
         signature: { type: "object" },
       },
     },
@@ -638,6 +640,7 @@ async function buildUpdateResponse(
     source_commit: string;
     build_id: string;
     release_created_at: Date;
+    manifest: unknown;
     runtime_profile_id: string;
     runtime_fingerprint: string;
     bundle_format: string;
@@ -662,6 +665,7 @@ async function buildUpdateResponse(
        release.source_commit,
        release.build_id,
        release.created_at AS release_created_at,
+       manifest.manifest,
        profile.id AS runtime_profile_id,
        profile.fingerprint AS runtime_fingerprint,
        profile.bundle_format,
@@ -671,6 +675,8 @@ async function buildUpdateResponse(
        ON release.organization_id = deployment.organization_id AND release.id = deployment.release_id
      JOIN runtime_profiles AS profile
        ON profile.organization_id = deployment.organization_id AND profile.id = deployment.runtime_profile_id
+     LEFT JOIN release_manifests AS manifest
+       ON manifest.organization_id = release.organization_id AND manifest.release_id = release.id
      WHERE deployment.organization_id = $1
        AND deployment.application_id = $2
        AND deployment.channel_id = $3
@@ -772,35 +778,16 @@ async function buildUpdateResponse(
 
   try {
     const keyId = await dependencies.signer.getActiveKeyId();
-  const manifestPayload = ReleaseManifestSchema.parse({
-      schemaVersion: 1,
-      releaseId: deployment.release_id,
-      application: { publicId: application.public_id, platform: input.platform },
-      runtime: {
-        fingerprint: deployment.runtime_fingerprint,
-        bundleFormat: deployment.bundle_format,
-        frameworkId: deployment.framework_id,
-      },
-      artifacts: artifactResult.rows.map((artifact) => {
-        const size = Number(artifact.size);
-        if (!Number.isSafeInteger(size) || size <= 0) throw new Error("Artifact size exceeds the protocol limit.");
-        return {
-          artifactId: artifact.artifact_id,
-          kind: artifact.kind,
-          sha256: artifact.sha256,
-          size,
-          contentType: artifact.content_type,
-          path: artifact.storage_key,
-        };
-      }),
-      createdAt: deployment.release_created_at.toISOString(),
-      source: { commit: deployment.source_commit, buildId: deployment.build_id },
-      keyId,
-    });
-    const manifestSignature = DetachedSignatureSchema.parse(await dependencies.signer.sign(manifestPayload, keyId));
-    if (manifestSignature.algorithm !== "Ed25519" || manifestSignature.keyId !== keyId) {
-      throw new Error("Signer returned a mismatched signature envelope.");
-    }
+    const manifest = SignedReleaseManifestSchema.parse(deployment.manifest);
+    if (manifest.signature.keyId !== manifest.keyId || manifest.releaseId !== deployment.release_id ||
+        manifest.application.publicId !== application.public_id || manifest.application.platform !== input.platform ||
+        manifest.runtime.fingerprint !== deployment.runtime_fingerprint || manifest.runtime.bundleFormat !== deployment.bundle_format ||
+        manifest.runtime.frameworkId !== deployment.framework_id || manifest.artifacts.length !== artifactResult.rows.length ||
+        manifest.artifacts.some((artifact, i) => {
+          const row = artifactResult.rows[i]!;
+          return artifact.artifactId !== row.artifact_id || artifact.sha256 !== row.sha256 || artifact.size !== Number(row.size) ||
+            artifact.kind !== row.kind || artifact.contentType !== row.content_type || artifact.path !== row.storage_key;
+        })) throw new Error("Stored manifest does not match the immutable release.");
 
     const envelopePayload = DeploymentEnvelopeSchema.parse({
       schemaVersion: 1,
@@ -828,13 +815,15 @@ async function buildUpdateResponse(
       throw new Error("Signer returned a mismatched signature envelope.");
     }
 
+    const downloadTtl = Math.min(300, Math.floor((deployment.expires_at.getTime() - Date.now()) / 1000));
+    if (downloadTtl <= 0) return { kind: "ok" as const, body: { status: "no-update" as const } };
     const artifacts = await Promise.all(
       artifactResult.rows.map(async (artifact) => {
         const signedUrl = await dependencies.artifactStorage!.createDownloadUrl({
           storageKey: artifact.storage_key,
           sha256: artifact.sha256,
           size: Number(artifact.size),
-        }, 300);
+        }, downloadTtl);
         const expiresAt = Date.parse(signedUrl.expiresAt);
         const now = Date.now();
         if (
@@ -853,7 +842,7 @@ async function buildUpdateResponse(
     const body = UpdateCheckResponseSchema.parse({
       status: "update",
       deployment: { ...envelopePayload, signature: envelopeSignature },
-      release: { ...manifestPayload, signature: manifestSignature },
+      release: manifest,
       artifacts,
     });
     return { kind: "ok" as const, body };
@@ -874,6 +863,21 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
   });
   const rateLimiter = dependencies.rateLimiter ?? new PostgresRateLimiter(dependencies.attestationPool);
   registerAdminTransactionLifecycle(app);
+  // Commit before emitting any successful HTTP response; onResponse is only a fallback.
+  app.addHook("onSend", async (request, reply, payload) => {
+    const context = request.adminContext;
+    if (!context) return payload;
+    request.adminContext = undefined;
+    try {
+      await context.client.query(reply.statusCode >= 400 ? "ROLLBACK" : "COMMIT");
+    } catch (error) {
+      await context.client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      context.client.release();
+    }
+    return payload;
+  });
 
   await app.register(swagger, {
     openapi: {
@@ -890,6 +894,8 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
       },
     },
   });
+
+  registerReleaseLifecycle(app, dependencies);
 
   app.get("/healthz", { schema: { hide: true } }, async () => ({ status: "ok" }));
 
@@ -1234,8 +1240,8 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
       } catch {
         return sendError(reply, 422, "RUNTIME_DESCRIPTOR_INVALID", "The runtime descriptor could not be verified.");
       }
-      const platform = await context.client.query<{ id: string }>(
-        `SELECT platform.id
+      const platform = await context.client.query<{ id: string; application_identifier: string; attestation_config: { teamId?: string; appAttestEnvironment?: string; signingCertificateSha256?: string } }>(
+        `SELECT platform.id, platform.application_identifier, platform.attestation_config
          FROM app_platforms AS platform
          JOIN applications AS application
            ON application.organization_id = platform.organization_id
@@ -1247,6 +1253,14 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
         [context.organizationId, params.applicationId, verified.platform, context.projectId],
       );
       if (platform.rowCount === 0) return sendError(reply, 404, "APPLICATION_PLATFORM_UNKNOWN", "Application platform is unknown.");
+      const identity = platform.rows[0]!;
+      const descriptor = verified.descriptor as { application?: { id?: string; bundleIdentifier?: string }; nativeBuild?: { signing?: { profile?: string; teamId?: string; packageName?: string; certificateSha256?: string } } };
+      const signing = descriptor.nativeBuild?.signing;
+      if (descriptor.application?.id !== params.applicationId || descriptor.application.bundleIdentifier !== identity.application_identifier ||
+          !signing || (verified.platform === "ios" && (signing.teamId !== identity.attestation_config.teamId || signing.profile !== identity.attestation_config.appAttestEnvironment)) ||
+          (verified.platform === "android" && (signing.packageName !== identity.application_identifier || signing.certificateSha256 !== identity.attestation_config.signingCertificateSha256))) {
+        return sendError(reply, 422, "RUNTIME_IDENTITY_MISMATCH", "The runtime build identity does not match the registered platform.");
+      }
 
       const id = randomUUID();
       try {
@@ -1572,6 +1586,9 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
   );
 
   app.setErrorHandler((error, request, reply) => {
+    if (typeof error === "object" && error !== null && "statusCode" in error && error.statusCode === 413) {
+      return sendError(reply, 413, "PAYLOAD_TOO_LARGE", "The request exceeds the permitted size.");
+    }
     if (typeof error === "object" && error !== null && "validation" in error && error.validation) {
       return sendError(reply, 400, "VALIDATION_ERROR", "The request payload is invalid.");
     }

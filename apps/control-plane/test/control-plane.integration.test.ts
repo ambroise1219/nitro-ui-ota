@@ -1,9 +1,14 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Pool, type PoolClient } from "pg";
 import type { FastifyInstance } from "fastify";
-import { hashBytes } from "@ota/security";
+import { hashBytes, signPayload, verifyPayload } from "@ota/security";
+import { FileSystemArtifactStore } from "@ota/storage";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SignedReleaseManifestSchema, type Deployment, type Release, type Artifact } from "@ota/protocol";
 import { computeUpdateCheckRequestHash, type ClientAttestationRegistrationVerifier, type ClientAttestationVerifier } from "../src/attestation.js";
 import { applyMigrations } from "../src/migrations.js";
 import { buildServer } from "../src/server.js";
@@ -13,6 +18,8 @@ import { withTenantTransaction } from "../src/db.js";
 const integration = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 const fingerprintA = `sha256:${"a".repeat(64)}`;
 const fingerprintB = `sha256:${"b".repeat(64)}`;
+const fixtureSigningKey = generateKeyPairSync("ed25519");
+const fixtureKeyId = "test-release-key";
 
 interface AppFixture {
   id: string;
@@ -214,6 +221,11 @@ async function seedRelease(
 async function markReleaseReady(client: PoolClient, organizationId: string, applicationId: string, releaseId: string) {
   await client.query("UPDATE releases SET status = 'uploaded' WHERE organization_id = $1 AND application_id = $2 AND id = $3", [organizationId, applicationId, releaseId]);
   await client.query("UPDATE releases SET status = 'validating' WHERE organization_id = $1 AND application_id = $2 AND id = $3", [organizationId, applicationId, releaseId]);
+  const row = (await client.query(`SELECT r.release_id,r.source_commit,r.build_id,r.created_at,a.public_id,p.platform,rt.fingerprint,rt.bundle_format,rt.framework_id FROM releases r JOIN applications a ON a.id=r.application_id AND a.organization_id=r.organization_id JOIN app_platforms p ON p.id=r.app_platform_id AND p.organization_id=r.organization_id JOIN runtime_profiles rt ON rt.id=r.runtime_profile_id AND rt.organization_id=r.organization_id WHERE r.organization_id=$1 AND r.id=$2`, [organizationId,releaseId])).rows[0]!;
+  const artifactRows = (await client.query(`SELECT a.artifact_id,a.kind,a.sha256,a.size,a.content_type,a.storage_key FROM release_artifacts ra JOIN artifacts a ON a.id=ra.artifact_id AND a.organization_id=ra.organization_id WHERE ra.organization_id=$1 AND ra.release_id=$2 ORDER BY a.artifact_id`, [organizationId,releaseId])).rows;
+  const payload = {schemaVersion:1,releaseId:row.release_id,application:{publicId:row.public_id,platform:row.platform},runtime:{fingerprint:row.fingerprint,bundleFormat:row.bundle_format,frameworkId:row.framework_id},artifacts:artifactRows.map(a=>({artifactId:a.artifact_id,kind:a.kind,sha256:a.sha256,size:Number(a.size),contentType:a.content_type,path:a.storage_key})),createdAt:row.created_at.toISOString(),source:{commit:row.source_commit,buildId:row.build_id},keyId:fixtureKeyId};
+  const manifest = SignedReleaseManifestSchema.parse({...payload,signature:signPayload(payload,fixtureKeyId,fixtureSigningKey.privateKey)});
+  await client.query(`INSERT INTO release_manifests (organization_id,application_id,release_id,manifest) VALUES ($1,$2,$3,$4::jsonb)`,[organizationId,applicationId,releaseId,JSON.stringify(manifest)]);
   await client.query("UPDATE releases SET status = 'ready' WHERE organization_id = $1 AND application_id = $2 AND id = $3", [organizationId, applicationId, releaseId]);
 }
 
@@ -487,8 +499,8 @@ integration("Control Plane PostgreSQL integration", () => {
     });
 
     await withTenantTransaction(tokenAdminPool, organizationA, async (client) => {
-      await seedToken(client, organizationA, tokenA, "tenant admin", ["ota.read", "ota.apps.manage"]);
-      await seedToken(client, organizationA, projectToken, "project token", ["ota.read", "ota.apps.manage"], projectA);
+      await seedToken(client, organizationA, tokenA, "tenant admin", ["ota.read", "ota.apps.manage", "ota.releases.publish", "ota.deployments.manage", "ota.deployments.rollback"]);
+      await seedToken(client, organizationA, projectToken, "project token", ["ota.read", "ota.apps.manage", "ota.releases.publish", "ota.deployments.manage", "ota.deployments.rollback"], projectA);
     });
     await withTenantTransaction(tokenAdminPool, organizationB, async (client) => {
       await seedToken(client, organizationB, tokenB, "read-only token", ["ota.read"]);
@@ -695,7 +707,7 @@ integration("Control Plane PostgreSQL integration", () => {
       method: "POST",
       url: `/api/v1/admin/applications/${fixtures.appB.id}/runtimes`,
       headers: { authorization: `Bearer ${fixtures.projectToken}` },
-      payload: { descriptor: { schemaVersion: 1, applicationId: fixtures.appB.id, platform: "ios", bundleFormat: "hermes-hbc-v1", frameworkId: fingerprintB, signature: {} } },
+      payload: { descriptor: { schemaVersion: 1, applicationId: fixtures.appB.id, runtime: {}, keyId: "test", signature: {} } },
     });
     expect(registerRuntimeOutsideProject.statusCode).toBe(404);
 
@@ -886,9 +898,8 @@ integration("Control Plane PostgreSQL integration", () => {
         descriptor: {
           schemaVersion: 1,
           applicationId: fixtures.appA.id,
-          platform: "ios",
-          bundleFormat: "hermes-hbc-v1",
-          frameworkId: fingerprintA,
+          runtime: {},
+          keyId: "test",
           signature: {},
         },
       },
@@ -1243,4 +1254,84 @@ integration("Control Plane PostgreSQL integration", () => {
       else process.env.NODE_ENV = originalNodeEnv;
     }
   });
+
+  it("runs signed release lifecycle with real filesystem bytes, project scopes, sequence locks and healthy rollback", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "ota-release-lifecycle-"));
+    const store = new FileSystemArtifactStore({ rootDirectory: directory });
+    const secondKey = generateKeyPairSync("ed25519");
+    let activeKeyId = fixtureKeyId;
+    let signatureCalls = 0;
+    const lifecycle = await buildServer({pool,clientPool,attestationPool,logger:false,clientAttestationVerifier:fakeAttestationVerifier,clientAttestationRegistrationVerifier:fakeAttestationRegistrationVerifier,artifactStore:store,
+      signer:{getActiveKeyId:async()=>activeKeyId,sign:async(payload,keyId)=>{signatureCalls++;return signPayload(payload,keyId,keyId===fixtureKeyId?fixtureSigningKey.privateKey:secondKey.privateKey);}},
+      artifactStorage:{createDownloadUrl:async artifact=>({url:`http://127.0.0.1:9000/${artifact.storageKey}`,expiresAt:new Date(Date.now()+60_000).toISOString()})},
+    });
+    const base=`/api/v1/admin/applications/${fixtures.appA.id}`;
+    const headers={authorization:`Bearer ${fixtures.projectToken}`};
+    const draftBody={platform:"ios",runtimeFingerprint:fixtures.appA.fingerprint,sourceCommit:"commit-lifecycle",buildId:"build-lifecycle"};
+    async function draft() {
+      const result=await lifecycle.inject({method:"POST",url:`${base}/releases`,headers,payload:draftBody});
+      expect(result.statusCode).toBe(201);
+      return result.json<Release>();
+    }
+    async function upload(release:Release, bytes:Buffer, body=bytes) {
+      const sha256=hashBytes(bytes).sha256;
+      return lifecycle.inject({method:"PUT",url:`${base}/releases/${release.releaseId}/artifacts/${sha256}`,headers:{...headers,"content-type":"application/octet-stream","x-ota-artifact-size":String(bytes.length),"x-ota-artifact-kind":"bundle","x-ota-artifact-content-type":"application/vnd.hermes.bytecode"},payload:body});
+    }
+    async function validate(release:Release) {return lifecycle.inject({method:"POST",url:`${base}/releases/${release.releaseId}/validate`,headers,payload:{}});}
+    const channel=`${base}/channels/${fixtures.appA.developmentChannelId}`;
+    const publish=(release:Release)=>lifecycle.inject({method:"POST",url:`${channel}/publish`,headers,payload:{releaseId:release.releaseId,rolloutPercentage:100,distributionProfile:"internal",changeClass:"bug-fix"}});
+    try {
+      const forbidden=await lifecycle.inject({method:"POST",url:`/api/v1/admin/applications/${fixtures.appB.id}/releases`,headers,payload:draftBody});
+      expect(forbidden.statusCode).toBe(404);
+      const foreign=await lifecycle.inject({method:"GET",url:`${base}/releases`,headers:{authorization:`Bearer ${fixtures.tokenB}`}});
+      expect(foreign.statusCode).toBe(404);
+      const first=await draft();
+      expect((await publish(first)).statusCode).toBe(409);
+      const bytes=Buffer.from("first verified bundle");
+      expect((await upload(first,bytes,Buffer.from("bad"))).statusCode).toBe(422);
+      const uploaded=await upload(first,bytes);
+      expect(uploaded.statusCode).toBe(201);
+      expect(uploaded.json<Artifact>().sha256).toBe(hashBytes(bytes).sha256);
+      expect((await upload(first,bytes)).statusCode).toBe(200);
+      const validated=await validate(first);
+      expect(validated.statusCode).toBe(200);
+      const manifest=SignedReleaseManifestSchema.parse(validated.json());
+      const {signature,...payload}=manifest;
+      expect(verifyPayload(payload,signature,new Map([[fixtureKeyId,fixtureSigningKey.publicKey]]))).toBe(true);
+      activeKeyId="rotated-key";
+      expect((await validate(first)).json()).toEqual(manifest);
+      expect(signatureCalls).toBe(1);
+      expect((await upload(first,Buffer.from("different bundle"))).statusCode).toBe(409);
+      const firstPublished=await publish(first);
+      expect(firstPublished.statusCode).toBe(201);
+      const firstDeployment=firstPublished.json<Deployment>();
+      const check=await lifecycle.inject({method:"POST",url:"/api/v1/client/update-check",payload:await attestedUpdateCheckBody(fixtures.appA,{environment:"development",channel:"development",installationId:"lifecycle-installation"})});
+      expect(check.statusCode).toBe(200);
+      const checkBody=check.json();
+      expect(checkBody.release).toEqual(manifest);
+      expect(checkBody.deployment.keyId).toBe(activeKeyId);
+      expect(verifyPayload((({signature: _signature,...envelope})=>envelope)(checkBody.deployment),checkBody.deployment.signature,new Map([[activeKeyId,secondKey.publicKey]]))).toBe(true);
+      const second=await draft();
+      expect((await upload(second,Buffer.from("second verified bundle"))).statusCode).toBe(201);
+      expect((await validate(second)).statusCode).toBe(200);
+      expect((await publish(second)).statusCode).toBe(201);
+      const rollback=()=>lifecycle.inject({method:"POST",url:`${channel}/rollback`,headers,payload:{releaseId:first.releaseId}});
+      expect((await rollback()).statusCode).toBe(409);
+      // Seed an already-authenticated health event; client event ingestion is owned separately.
+      await withTenantTransaction(clientPool,fixtures.organizationA,client=>client.query(`INSERT INTO update_events (id,organization_id,application_id,event_id,installation_id,deployment_id,release_id,runtime_fingerprint,event_type,occurred_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'startup_confirmed',now())`,[randomUUID(),fixtures.organizationA,fixtures.appA.id,randomUUID(),"lifecycle-installation",firstDeployment.id,first.id,fixtures.appA.fingerprint]));
+      const roll=await rollback();
+      expect(roll.statusCode).toBe(201);
+      expect(roll.json<Deployment>().releaseId).toBe(first.releaseId);
+      const patch=(rolloutPercentage:number, token:string)=>lifecycle.inject({method:"PATCH",url:`${channel}/rollout`,headers:{authorization:`Bearer ${token}`},payload:{rolloutPercentage,rolloutPaused:false}});
+      const simultaneous=await Promise.all([patch(25,fixtures.tokenA),patch(75,fixtures.projectToken)]);
+      expect(simultaneous.map(r=>r.statusCode)).toEqual([201,201]);
+      const seq=simultaneous.map(r=>r.json<Deployment>().sequence).sort((a,b)=>a-b);
+      expect(seq).toEqual([roll.json<Deployment>().sequence+1,roll.json<Deployment>().sequence+2]);
+      const metrics=await lifecycle.inject({method:"GET",url:`${channel}/metrics`,headers});
+      expect(metrics.json()).toEqual({counts:{startup_confirmed:1}});
+      const list=await lifecycle.inject({method:"GET",url:`${channel}/deployments`,headers});
+      expect(list.json<{items:Deployment[]}>().items.filter(d=>d.status==="active")).toHaveLength(1);
+    } finally { await lifecycle.close(); await rm(directory,{recursive:true,force:true}); }
+  });
+
 });
