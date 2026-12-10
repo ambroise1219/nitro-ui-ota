@@ -8,8 +8,8 @@ import { FileSystemArtifactStore } from "@ota/storage";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SignedReleaseManifestSchema, type Deployment, type Release, type Artifact } from "@ota/protocol";
-import { computeUpdateCheckRequestHash, type ClientAttestationRegistrationVerifier, type ClientAttestationVerifier } from "../src/attestation.js";
+import { SignedReleaseManifestSchema, ClientEventsBatchRequestSchema, type Deployment, type Release, type Artifact } from "@ota/protocol";
+import { computeClientEventsRequestHash, computeUpdateCheckRequestHash, type ClientAttestationRegistrationVerifier, type ClientAttestationVerifier } from "../src/attestation.js";
 import { applyMigrations } from "../src/migrations.js";
 import { buildServer } from "../src/server.js";
 import { createAdminBearer, hashAdminBearer } from "../src/auth.js";
@@ -1305,7 +1305,8 @@ integration("Control Plane PostgreSQL integration", () => {
       const firstPublished=await publish(first);
       expect(firstPublished.statusCode).toBe(201);
       const firstDeployment=firstPublished.json<Deployment>();
-      const check=await lifecycle.inject({method:"POST",url:"/api/v1/client/update-check",payload:await attestedUpdateCheckBody(fixtures.appA,{environment:"development",channel:"development",installationId:"lifecycle-installation"})});
+      const checkInput=await attestedUpdateCheckBody(fixtures.appA,{environment:"development",channel:"development",installationId:"lifecycle-installation"});
+      const check=await lifecycle.inject({method:"POST",url:"/api/v1/client/update-check",payload:checkInput});
       expect(check.statusCode).toBe(200);
       const checkBody=check.json();
       expect(checkBody.release).toEqual(manifest);
@@ -1317,8 +1318,16 @@ integration("Control Plane PostgreSQL integration", () => {
       expect((await publish(second)).statusCode).toBe(201);
       const rollback=()=>lifecycle.inject({method:"POST",url:`${channel}/rollback`,headers,payload:{releaseId:first.releaseId}});
       expect((await rollback()).statusCode).toBe(409);
-      // Seed an already-authenticated health event; client event ingestion is owned separately.
-      await withTenantTransaction(clientPool,fixtures.organizationA,client=>client.query(`INSERT INTO update_events (id,organization_id,application_id,event_id,installation_id,deployment_id,release_id,runtime_fingerprint,event_type,occurred_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'startup_confirmed',now())`,[randomUUID(),fixtures.organizationA,fixtures.appA.id,randomUUID(),"lifecycle-installation",firstDeployment.id,first.id,fixtures.appA.fingerprint]));
+      const eventChallenge=(await lifecycle.inject({method:"POST",url:"/api/v1/client/attestation-challenge",payload:{}})).json<{challengeId:string;nonce:string}>();
+      const batch=ClientEventsBatchRequestSchema.parse({
+        schemaVersion:1,applicationPublicId:fixtures.appA.publicId,platform:"ios",installationId:"lifecycle-installation",
+        events:[{eventId:randomUUID(),installationId:"lifecycle-installation",deploymentId:firstDeployment.deploymentId,releaseId:first.releaseId,runtimeFingerprint:fixtures.appA.fingerprint,type:"startup_confirmed",occurredAt:new Date().toISOString()}],
+        attestation:{...checkInput.attestation,challengeId:eventChallenge.challengeId,nonce:eventChallenge.nonce,token:"placeholder"},
+      });
+      batch.attestation.token=JSON.stringify({...JSON.parse(checkInput.attestation.token),nonce:eventChallenge.nonce,requestHash:computeClientEventsRequestHash(batch,eventChallenge.nonce),previousCounter:1,assertionCounter:2});
+      const eventResult=await lifecycle.inject({method:"POST",url:"/api/v1/client/events",payload:batch});
+      expect(eventResult.statusCode).toBe(200);
+      expect(eventResult.json()).toEqual({schemaVersion:1,accepted:1,duplicates:0});
       const roll=await rollback();
       expect(roll.statusCode).toBe(201);
       expect(roll.json<Deployment>().releaseId).toBe(first.releaseId);

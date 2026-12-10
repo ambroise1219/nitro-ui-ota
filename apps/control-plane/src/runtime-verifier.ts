@@ -1,4 +1,4 @@
-import { validateRuntimeDescriptor } from "@ota/nitroui-adapter";
+import { validateRuntimeDescriptor } from "@ota/nitroui-adapter/runtime-descriptor";
 import { importPublicKey, verifyPayload, type PublicKeySet } from "@ota/security";
 import { computeRuntimeDescriptorFingerprint, type RuntimeDescriptorVerifier, type VerifiedRuntimeDescriptor } from "./signing.js";
 

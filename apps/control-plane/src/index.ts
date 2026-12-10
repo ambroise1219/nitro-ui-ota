@@ -1,5 +1,6 @@
 import { Pool } from "pg";
 import { buildServer } from "./server.js";
+import { createDeliveryDependencies } from "./delivery-config.js";
 import { createNativeAttestationDependencies } from "./attestation-provider.js";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -35,7 +36,8 @@ const attestationPool = new Pool({
 });
 
 const app = await buildServer({ pool: adminPool, clientPool, attestationPool,
-  ...createNativeAttestationDependencies({ pool: attestationPool, env: process.env }) });
+  ...createNativeAttestationDependencies({ pool: attestationPool, env: process.env }),
+  ...await createDeliveryDependencies(process.env) });
 const port = Number(process.env.PORT ?? 8080);
 const host = process.env.HOST ?? "127.0.0.1";
 

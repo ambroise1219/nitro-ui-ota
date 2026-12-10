@@ -6,7 +6,7 @@ import type {
   BootTransition,
   RollbackReason,
   StagedRelease,
-} from './types'
+} from './types.js'
 
 function validateBundle(bundle: BootBundle): void {
   if (bundle.source !== 'embedded' && bundle.source !== 'ota') throw new Error('A boot bundle has an unsupported source.')

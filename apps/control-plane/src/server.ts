@@ -6,6 +6,8 @@ import {
   AttestationChallengeResponseSchema,
   ClientAttestationRegistrationRequestSchema,
   ClientAttestationRegistrationResponseSchema,
+  ClientEventsBatchRequestSchema,
+  ClientEventsBatchResponseSchema,
   ChangeClassSchema,
   DistributionProfileSchema,
   DetachedSignatureSchema,
@@ -22,6 +24,7 @@ import type { Pool, PoolClient } from "pg";
 import { hashBytes } from "@ota/security";
 import {
   computeUpdateCheckRequestHash,
+  computeClientEventsRequestHash,
   hashAttestationNonce,
   type ClientAttestationRegistrationVerifier,
   type ClientAttestationVerifier,
@@ -34,6 +37,8 @@ import { PostgresRateLimiter, type RateLimiter } from "./rate-limit.js";
 import type { DistributionPolicyEvaluator } from "./policy.js";
 import { computeRuntimeDescriptorFingerprint, type UpdateDeliveryDependencies, type VerifiedRuntimeDescriptor } from "./signing.js";
 import { registerReleaseLifecycle } from "./release-lifecycle.js";
+import { registerArtifactDownloadRoute } from "./artifact-downloads.js";
+import { EventIngestionError, ingestClientEvents, recordDelivery } from "./telemetry.js";
 import type { ArtifactStore } from "@ota/storage";
 
 interface ServerDependencies extends UpdateDeliveryDependencies {
@@ -308,7 +313,12 @@ async function validateAttestationChallenge(pool: Pool, challengeId: string, non
     return { statusCode: 409, code: "CLIENT_ATTESTATION_REPLAY", message: "The attestation challenge is expired or has already been used." };
   }
 
-  const nonceHash = hashAttestationNonce(nonce);
+  let nonceHash: Buffer;
+  try {
+    nonceHash = hashAttestationNonce(nonce);
+  } catch {
+    return { statusCode: 401, code: "CLIENT_ATTESTATION_INVALID", message: "The client attestation is invalid." };
+  }
   if (challenge.nonce_hash.length !== nonceHash.length || !timingSafeEqual(challenge.nonce_hash, nonceHash)) {
     return { statusCode: 401, code: "CLIENT_ATTESTATION_INVALID", message: "The client attestation is invalid." };
   }
@@ -896,6 +906,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
   });
 
   registerReleaseLifecycle(app, dependencies);
+  registerArtifactDownloadRoute(app, dependencies.artifactDownloads);
 
   app.get("/healthz", { schema: { hide: true } }, async () => ({ status: "ok" }));
 
@@ -1258,7 +1269,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
       const signing = descriptor.nativeBuild?.signing;
       if (descriptor.application?.id !== params.applicationId || descriptor.application.bundleIdentifier !== identity.application_identifier ||
           !signing || (verified.platform === "ios" && (signing.teamId !== identity.attestation_config.teamId || signing.profile !== identity.attestation_config.appAttestEnvironment)) ||
-          (verified.platform === "android" && (signing.packageName !== identity.application_identifier || signing.certificateSha256 !== identity.attestation_config.signingCertificateSha256))) {
+          (verified.platform === "android" && (signing.packageName !== identity.application_identifier || signing.certificateSha256 !== `sha256:${identity.attestation_config.signingCertificateSha256}`))) {
         return sendError(reply, 422, "RUNTIME_IDENTITY_MISMATCH", "The runtime build identity does not match the registered platform.");
       }
 
@@ -1298,6 +1309,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
   app.post(
     "/api/v1/client/attestation/register",
     {
+      bodyLimit: 128 * 1024,
       schema: {
         tags: ["client"],
         summary: "Register a verified Apple App Attest key and receipt",
@@ -1338,6 +1350,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
       const parsed = ClientAttestationRegistrationRequestSchema.safeParse(request.body);
       if (!parsed.success) return sendError(reply, 400, "VALIDATION_ERROR", "The App Attest registration payload is invalid.");
       const input = parsed.data;
+      if (!await enforceRateLimit(rateLimiter, request, reply, "registration", 30, 60)) return;
       const verifier = dependencies.clientAttestationRegistrationVerifier;
       if (!verifier) {
         return sendError(reply, 503, "CLIENT_ATTESTATION_UNAVAILABLE", "Apple App Attest registration verification is not configured.");
@@ -1473,7 +1486,8 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
         response: { 201: { type: "object", additionalProperties: false, required: ["schemaVersion", "challengeId", "nonce", "expiresAt"], properties: { schemaVersion: { const: 1 }, challengeId: { type: "string", format: "uuid" }, nonce: { type: "string" }, expiresAt: { type: "string", format: "date-time" } } } },
       },
     },
-    async (_request, reply) => {
+    async (request, reply) => {
+      if (!await enforceRateLimit(rateLimiter, request, reply, "challenge", 180, 60)) return;
       if (!dependencies.clientAttestationVerifier && !dependencies.clientAttestationRegistrationVerifier) {
         return sendError(reply, 503, "CLIENT_ATTESTATION_UNAVAILABLE", "Native client attestation verification is not configured.");
       }
@@ -1497,6 +1511,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
   app.post(
     "/api/v1/client/update-check",
     {
+      bodyLimit: 128 * 1024,
       schema: {
         tags: ["client"],
         summary: "Check for a compatible OTA deployment",
@@ -1515,6 +1530,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
       const parsed = UpdateCheckRequestSchema.safeParse(request.body);
       if (!parsed.success) return sendError(reply, 400, "VALIDATION_ERROR", "The update-check payload is invalid.");
       const input = parsed.data;
+      if (!await enforceRateLimit(rateLimiter, request, reply, "update-check", 180, 60)) return;
       const localBypass = isLocalDevelopmentBypass(request.ip, input.environment);
       let verifiedAttestation: (VerifiedClientAttestation & { organizationId?: string; applicationId?: string }) | undefined;
       if (!localBypass) {
@@ -1568,7 +1584,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
           assertionCounter = identity.assertionCounter;
           attestationKeyId = identity.attestationKeyId;
         }
-        return buildUpdateResponse(
+        const response = await buildUpdateResponse(
           client,
           publicRecord.organization_id,
           publicRecord.application_id,
@@ -1577,6 +1593,10 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
           assertionCounter,
           attestationKeyId,
         );
+        if (response.kind === "ok") {
+          await recordDelivery(client, publicRecord.organization_id, publicRecord.application_id, input.installationId, response.body);
+        }
+        return response;
       });
       if (result.kind === "error") {
         return sendError(reply, result.error.statusCode, result.error.code, result.error.message);
@@ -1584,6 +1604,59 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
       return reply.code(200).send(result.body);
     },
   );
+
+  app.post("/api/v1/client/events", {
+    bodyLimit: 128 * 1024,
+    schema: {
+      tags: ["client"],
+      summary: "Ingest an attested and idempotent client lifecycle batch",
+      body: {
+        type: "object", additionalProperties: false,
+        required: ["schemaVersion", "applicationPublicId", "platform", "installationId", "events", "attestation"],
+        properties: {
+          schemaVersion: { const: 1 },
+          applicationPublicId: { type: "string" },
+          platform: { enum: ["ios", "android"] },
+          installationId: { type: "string" },
+          events: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", additionalProperties: true } },
+          attestation: { type: "object", additionalProperties: true },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const parsed = ClientEventsBatchRequestSchema.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "VALIDATION_ERROR", "The event batch is invalid.");
+    const input = parsed.data;
+    if (!await enforceRateLimit(rateLimiter, request, reply, "events", 180, 60)) return;
+    const verifier = dependencies.clientAttestationVerifier;
+    if (!verifier) return sendError(reply, 503, "CLIENT_ATTESTATION_UNAVAILABLE", "Native client attestation verification is not configured.");
+    const verification = await verifyClientAttestation(
+      dependencies.attestationPool, input, input.attestation,
+      computeClientEventsRequestHash(input, input.attestation.nonce), verifier,
+    );
+    if ("statusCode" in verification) return sendError(reply, verification.statusCode, verification.code, verification.message);
+    const lookup = await dependencies.clientPool.query<{ organization_id: string; application_id: string }>(
+      "SELECT organization_id, application_id FROM public_app_index WHERE public_id = $1",
+      [input.applicationPublicId],
+    );
+    const record = lookup.rows[0];
+    if (!record) return sendError(reply, 404, "APP_UNKNOWN", "Application is unknown.");
+    if (verification.organizationId &&
+      (verification.organizationId !== record.organization_id || verification.applicationId !== record.application_id)) {
+      return sendError(reply, 401, "CLIENT_ATTESTATION_INVALID", "The attestation is not bound to this application.");
+    }
+    try {
+      const response = await withTenantTransaction(dependencies.clientPool, record.organization_id, async (client) => {
+        const identity = await verifyApplicationPlatformIdentity(client, record.organization_id, record.application_id, input, verification);
+        if ("statusCode" in identity) throw new EventIngestionError(identity.code, identity.statusCode, identity.message);
+        return ingestClientEvents(client, record.organization_id, record.application_id, input, identity);
+      });
+      return reply.code(200).send(ClientEventsBatchResponseSchema.parse(response));
+    } catch (error) {
+      if (error instanceof EventIngestionError) return sendError(reply, error.statusCode, error.code, error.message);
+      throw error;
+    }
+  });
 
   app.setErrorHandler((error, request, reply) => {
     if (typeof error === "object" && error !== null && "statusCode" in error && error.statusCode === 413) {

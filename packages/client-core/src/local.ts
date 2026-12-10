@@ -9,9 +9,9 @@ import {
   type DownloadArtifact, type SignedDeploymentEnvelope, type SignedReleaseManifest,
 } from '@ota/protocol'
 import { canonicalizeJson, importPublicKey, verifyPayload, type PublicKeySet } from '@ota/security'
-import { createBootState } from './boot-state'
-import type { BootBundle, BootSelection, RollbackReason, StagedRelease } from './types'
-import { ArtifactIntegrityError, LocalArtifacts, privateDirectory, syncDirectory, type DownloadBody } from './local-artifacts'
+import { createBootState } from './boot-state.js'
+import type { BootBundle, BootSelection, RollbackReason, StagedRelease } from './types.js'
+import { ArtifactIntegrityError, LocalArtifacts, privateDirectory, syncDirectory, type DownloadBody } from './local-artifacts.js'
 
 export interface LocalRuntimeIdentity {
   applicationPublicId: string

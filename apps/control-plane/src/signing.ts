@@ -1,6 +1,6 @@
 import { hashBytes, canonicalizeJson, signPayload, type PrivateSigningKey } from "@ota/security";
 import type { DetachedSignature, Platform } from "@ota/protocol";
-import { runtimeFingerprintPayload, validateRuntimeDescriptor } from "@ota/nitroui-adapter";
+import { runtimeFingerprintPayload, validateRuntimeDescriptor } from "@ota/nitroui-adapter/runtime-descriptor";
 import type { ArtifactStore } from "@ota/storage";
 import type { SignedArtifactDownloads } from "./artifact-downloads.js";
 
