@@ -266,7 +266,7 @@ describe("ota CLI", () => {
     }));
     const io = runtime({ cwd });
     expect(await runCli(["runtime", "inspect", path, "--json"], io)).toBe(9);
-    expect(JSON.stringify(jsonOutput(io))).toContain("Runtime descriptor application identity is incomplete");
+    expect(JSON.stringify(jsonOutput(io))).toContain("RUNTIME_DESCRIPTOR_INVALID");
   });
 
   it("detects changes to nested runtime fields", async () => {
