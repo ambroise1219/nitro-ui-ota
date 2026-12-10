@@ -1,7 +1,11 @@
 \set ON_ERROR_STOP on
 
-\getenv app_user POSTGRES_APP_USER
-\getenv app_password POSTGRES_APP_PASSWORD
+\getenv admin_user POSTGRES_ADMIN_USER
+\getenv admin_password POSTGRES_ADMIN_PASSWORD
+\getenv client_user POSTGRES_CLIENT_USER
+\getenv client_password POSTGRES_CLIENT_PASSWORD
+\getenv attestation_user POSTGRES_ATTESTATION_USER
+\getenv attestation_password POSTGRES_ATTESTATION_PASSWORD
 \getenv migrator_user POSTGRES_MIGRATOR_USER
 \getenv migrator_password POSTGRES_MIGRATOR_PASSWORD
 \getenv token_admin_user POSTGRES_TOKEN_ADMIN_USER
@@ -9,12 +13,22 @@
 \getenv database_name POSTGRES_DB
 
 SELECT format(
-  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
-  :'app_user',
-  :'app_password'
+  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD %L',
+  :'admin_user',
+  :'admin_password'
 ) \gexec
 SELECT format(
-  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
+  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD %L',
+  :'client_user',
+  :'client_password'
+) \gexec
+SELECT format(
+  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD %L',
+  :'attestation_user',
+  :'attestation_password'
+) \gexec
+SELECT format(
+  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD %L',
   :'migrator_user',
   :'migrator_password'
 ) \gexec
@@ -24,32 +38,14 @@ SELECT format(
   :'token_admin_password'
 ) \gexec
 
-SELECT format('GRANT CONNECT ON DATABASE %I TO %I, %I, %I', :'database_name', :'app_user', :'migrator_user', :'token_admin_user') \gexec
+SELECT format('GRANT CONNECT ON DATABASE %I TO %I, %I, %I, %I, %I', :'database_name', :'admin_user', :'client_user', :'attestation_user', :'migrator_user', :'token_admin_user') \gexec
 
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 SELECT format('CREATE SCHEMA ota AUTHORIZATION %I', :'migrator_user') \gexec
-SELECT format('GRANT USAGE ON SCHEMA ota TO %I', :'app_user') \gexec
 
-SELECT format('ALTER ROLE %I SET search_path TO ota, public', :'app_user') \gexec
+-- Object privileges are granted explicitly by the Control Plane migrations.
+SELECT format('ALTER ROLE %I SET search_path TO ota, public', :'admin_user') \gexec
+SELECT format('ALTER ROLE %I SET search_path TO ota, public', :'client_user') \gexec
+SELECT format('ALTER ROLE %I SET search_path TO ota, public', :'attestation_user') \gexec
 SELECT format('ALTER ROLE %I SET search_path TO ota, public', :'migrator_user') \gexec
-
-SELECT format(
-  'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA ota GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I',
-  :'migrator_user',
-  :'app_user'
-) \gexec
-SELECT format(
-  'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA ota GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I',
-  :'migrator_user',
-  :'app_user'
-) \gexec
-SELECT format(
-  'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA ota GRANT EXECUTE ON FUNCTIONS TO %I',
-  :'migrator_user',
-  :'app_user'
-) \gexec
-SELECT format(
-  'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA ota GRANT USAGE ON TYPES TO %I',
-  :'migrator_user',
-  :'app_user'
-) \gexec
+SELECT format('ALTER ROLE %I SET search_path TO ota, public', :'token_admin_user') \gexec
