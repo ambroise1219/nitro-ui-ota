@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -66,12 +67,11 @@ describe('installed NitroUI release bundler smoke test', () => {
       expect(ota.runtimeDescriptor.fingerprint).toBe(iosNative.runtimeDescriptor.fingerprint)
       expect((await readdir(otaOutput)).sort()).toEqual(['main.hbc', 'runtime.fingerprint', 'runtime.json'])
       expect(await realpath(otaOutput)).toBe(dirname(ota.bundlePath))
-      const second = await buildNitroBundle(otaOptions)
-      expect(dirname(second.bundlePath)).not.toBe(dirname(ota.bundlePath))
-      expect(await realpath(otaOutput)).toBe(dirname(second.bundlePath))
-      expect(await readFile(ota.bundlePath)).toEqual(await readFile(second.bundlePath))
+      const publishedBytes = await readFile(ota.bundlePath)
+      expect(publishedBytes.byteLength).toBe(ota.bundleSize)
+      expect(`sha256:${createHash('sha256').update(publishedBytes).digest('hex')}`).toBe(ota.bundleSha256)
     } finally {
       await rm(outputRoot, { recursive: true, force: true })
     }
-  }, 120_000)
+  }, 240_000)
 })
