@@ -1,0 +1,33 @@
+{
+  "name": "@ota/attestation",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./src/index.ts",
+  "files": ["src", "dist", "certs", "README.md"],
+  "engines": {
+    "node": ">=22"
+  },
+  "description": "Server-side Apple App Attest and Google Play Integrity verification",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "bun": "./src/index.ts",
+      "node": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ota/security": "0.1.0",
+    "cbor": "11.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  }
+}
