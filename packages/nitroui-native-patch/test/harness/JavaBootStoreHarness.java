@@ -2,6 +2,8 @@ package com.margelo.nitroui.runtime;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Base64;
+import java.util.Collections;
 
 public final class JavaBootStoreHarness {
   private static void printBoot(NitroOTABootStore.Selection boot) {
@@ -9,17 +11,24 @@ public final class JavaBootStoreHarness {
     else System.out.println(boot.release.releaseId + " " + (boot.attemptId == null ? "active" : "pending"));
   }
 
-  private static NitroOTABootStore.Release release(String[] args) {
-    return new NitroOTABootStore.Release(args[3], args[1], args[4], Long.parseLong(args[5]));
+  private static void stage(NitroOTABootStore store, String[] args) throws IOException {
+    store.stageSignedRelease(new NitroOTAVerifier.SignedPayload(Base64.getDecoder().decode(args[4]), args[5], args[6]),
+      new NitroOTAVerifier.SignedPayload(Base64.getDecoder().decode(args[7]), args[8], args[9]));
   }
 
   public static void main(String[] args) throws Exception {
     File root = new File(args[0]);
-    NitroOTABootStore store = new NitroOTABootStore(root, args[1]);
+    String channel = System.getenv("OTA_TEST_CHANNEL");
+    NitroOTAVerifier verifier = new NitroOTAVerifier("app_pub_0123456789abcdef", "android",
+      "production", channel == null ? "stable" : channel, args[1], "hermes-hbc-v1",
+      "sha256:" + String.join("", Collections.nCopies(64, "c")),
+      Collections.singletonMap("release-key", Base64.getDecoder().decode(System.getenv("OTA_TEST_RELEASE_KEY"))),
+      Collections.singletonMap("deployment-key", Base64.getDecoder().decode(System.getenv("OTA_TEST_DEPLOYMENT_KEY"))));
+    NitroOTABootStore store = new NitroOTABootStore(root, verifier);
     String command = args[2];
     switch (command) {
-      case "stage":
-        store.stageVerifiedRelease(release(args));
+      case "stage": case "stage-raw":
+        stage(store, args);
         System.out.println("staged");
         return;
       case "activate":
@@ -32,13 +41,13 @@ public final class JavaBootStoreHarness {
         return;
       case "external-rollback":
         if (store.beginBoot() == null) throw new IOException("no OTA boot to roll back");
-        new NitroOTABootStore(root, args[1]).rollbackToPrevious();
+        new NitroOTABootStore(root, verifier).rollbackToPrevious();
         if (store.beginBoot() != null) throw new IOException("revoked boot remained selected");
         System.out.println("embedded");
         return;
       case "stage-after-boot":
         NitroOTABootStore.Selection before = store.beginBoot();
-        store.stageVerifiedRelease(release(args));
+        stage(store, args);
         store.activateOnNextLaunch(args[3]);
         if (store.beginBoot() != before) throw new IOException("reload consumed an activation");
         printBoot(before);
