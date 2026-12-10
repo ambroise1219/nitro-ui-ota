@@ -42,6 +42,9 @@ jobs:
       DATABASE_URL: postgresql://ota_app:ota_app_local_only@127.0.0.1:5432/ota_test
       MIGRATOR_DATABASE_URL: postgresql://ota_migrator:ota_migrator_local_only@127.0.0.1:5432/ota_test
       TOKEN_ADMIN_DATABASE_URL: postgresql://ota_token_admin:ota_token_admin_local_only@127.0.0.1:5432/ota_test
+      TEST_DATABASE_URL: postgresql://ota_app:ota_app_local_only@127.0.0.1:5432/ota_test
+      TEST_MIGRATOR_DATABASE_URL: postgresql://ota_migrator:ota_migrator_local_only@127.0.0.1:5432/ota_test
+      TEST_TOKEN_ADMIN_DATABASE_URL: postgresql://ota_token_admin:ota_token_admin_local_only@127.0.0.1:5432/ota_test
     steps:
       - name: Check out source
         uses: actions/checkout@v7
