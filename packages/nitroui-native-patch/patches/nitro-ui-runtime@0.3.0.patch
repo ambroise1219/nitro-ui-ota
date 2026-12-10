@@ -112,10 +112,10 @@ index 0000000..56dde77
 +}
 diff --git a/Sources/NitroUIRuntime/NitroOTABootStore.swift b/Sources/NitroUIRuntime/NitroOTABootStore.swift
 new file mode 100644
-index 0000000..adada44
+index 0000000..1276e3d
 --- /dev/null
 +++ b/Sources/NitroUIRuntime/NitroOTABootStore.swift
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,384 @@
 +public import Foundation
 +import CryptoKit
 +import Darwin
@@ -154,7 +154,9 @@ index 0000000..adada44
 +    var attemptId: String?
 +  }
 +  private struct State: Codable {
-+    var version = 1
++    var version = 2
++    var scope: String
++    var highestSequence: Int64 = 0
 +    var runtimeFingerprint: String
 +    var active: NitroOTARelease?
 +    var previous: NitroOTARelease?
@@ -164,6 +166,7 @@ index 0000000..adada44
 +
 +  public let root: URL
 +  public let runtimeFingerprint: String
++  private let verifier: NitroOTAVerifier
 +  private let mutex = NSLock()
 +  private var didBegin = false
 +  private var selected: NitroOTABootSelection?
@@ -172,21 +175,22 @@ index 0000000..adada44
 +
 +  /// Pass the host's app-private OTA directory. The caller must own this
 +  /// directory and publish verified artifacts atomically without in-place writes.
-+  public init(root: URL, runtimeFingerprint: String) throws {
-+    guard root.isFileURL, Self.isDigest(runtimeFingerprint) else { throw NitroOTABootError.invalidMetadata }
++  public init(root: URL, verifier: NitroOTAVerifier) throws {
++    guard root.isFileURL, Self.isDigest(verifier.runtimeFingerprint) else { throw NitroOTABootError.invalidMetadata }
 +    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 +    self.root = root.standardizedFileURL.resolvingSymlinksInPath()
-+    self.runtimeFingerprint = runtimeFingerprint
++    self.runtimeFingerprint = verifier.runtimeFingerprint
++    self.verifier = verifier
 +  }
 +
 +  /// Production entry point; construct the fixed app-private root without
 +  /// following symlinks in the NitroUI/OTA components.
-+  public static func openAppPrivate(runtimeFingerprint: String) throws -> NitroOTABootStore {
++  public static func openAppPrivate(verifier: NitroOTAVerifier) throws -> NitroOTABootStore {
 +    guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
 +      throw NitroOTABootError.invalidPath
 +    }
 +    let root = try NitroBundlePathResolver.appPrivateOTADirectory(in: support)
-+    return try NitroOTABootStore(root: root, runtimeFingerprint: runtimeFingerprint)
++    return try NitroOTABootStore(root: root, verifier: verifier)
 +  }
 +
 +  deinit { if bootLease >= 0 { close(bootLease) } }
@@ -198,12 +202,15 @@ index 0000000..adada44
 +      .appendingPathComponent("main.hbc")
 +  }
 +
-+  /// Caller must verify the signed manifest/authorization before invoking this.
-+  /// This store independently checks the runtime, size, SHA-256 and local path.
-+  public func stageVerifiedRelease(_ release: NitroOTARelease) throws {
++  /// The only staging entry point: authenticate both exact signed payloads,
++  /// derive metadata from them, then commit the sequence and stage together.
++  public func stageSignedRelease(release signedRelease: NitroOTASignedPayload,
++                                 deployment signedDeployment: NitroOTASignedPayload) throws {
 +    try locked {
-+      try verifyArtifact(release)
 +      try transaction { state in
++        let (release, sequence) = try verifier.verify(release: signedRelease, deployment: signedDeployment)
++        guard sequence > state.highestSequence else { throw NitroOTABootError.invalidTransition }
++        try verifyArtifact(release)
 +        guard state.pending == nil, state.active?.releaseId != release.releaseId,
 +              !state.rejected.contains(release.releaseId), state.rejected.count < 256 else {
 +          throw NitroOTABootError.invalidTransition
@@ -212,6 +219,7 @@ index 0000000..adada44
 +          throw NitroOTABootError.invalidTransition
 +        }
 +        state.pending = Pending(release: release, phase: "staged", attemptId: nil)
++        state.highestSequence = sequence
 +      }
 +    }
 +  }
@@ -441,7 +449,7 @@ index 0000000..adada44
 +  private func load() throws -> State {
 +    let fd = open(journal.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
 +    if fd < 0 {
-+      if errno == ENOENT { return State(runtimeFingerprint: runtimeFingerprint) }
++      if errno == ENOENT { return State(scope: verifier.scope, runtimeFingerprint: runtimeFingerprint) }
 +      throw NitroOTABootError.io
 +    }
 +    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -451,8 +459,16 @@ index 0000000..adada44
 +          info.st_size > 0, info.st_size <= 65536, let data = try file.read(upToCount: 65537),
 +          data.count == info.st_size else { throw NitroOTABootError.invalidState }
 +    let state = try JSONDecoder().decode(State.self, from: data)
-+    guard state.version == 1, Self.isDigest(state.runtimeFingerprint) else { throw NitroOTABootError.invalidState }
-+    if state.runtimeFingerprint != runtimeFingerprint { return State(runtimeFingerprint: runtimeFingerprint) }
++    guard state.version == 2, state.scope == verifier.scope, Self.isDigest(state.runtimeFingerprint),
++          state.highestSequence >= 0, state.highestSequence <= 9_007_199_254_740_991 else {
++      throw NitroOTABootError.invalidState
++    }
++    if state.runtimeFingerprint != runtimeFingerprint {
++      return State(scope: verifier.scope, highestSequence: state.highestSequence, runtimeFingerprint: runtimeFingerprint)
++    }
++    if state.highestSequence == 0 && (state.active != nil || state.previous != nil || state.pending != nil || !state.rejected.isEmpty) {
++      throw NitroOTABootError.invalidState
++    }
 +    guard state.rejected.count <= 258, Set(state.rejected).count == state.rejected.count,
 +          state.rejected.allSatisfy(Self.isReleaseId) else { throw NitroOTABootError.invalidState }
 +    for release in [state.active, state.previous, state.pending?.release].compactMap({ $0 }) { try validate(release) }
@@ -482,6 +498,135 @@ index 0000000..adada44
 +    guard directory >= 0 else { throw NitroOTABootError.io }
 +    defer { close(directory) }
 +    guard fsync(directory) == 0 else { throw NitroOTABootError.io }
++  }
++}
+diff --git a/Sources/NitroUIRuntime/NitroOTAVerifier.swift b/Sources/NitroUIRuntime/NitroOTAVerifier.swift
+new file mode 100644
+index 0000000..8835acd
+--- /dev/null
++++ b/Sources/NitroUIRuntime/NitroOTAVerifier.swift
+@@ -0,0 +1,123 @@
++public import Foundation
++import CryptoKit
++
++/// Exact signed bytes from @ota/security, not a native canonicalization claim.
++public struct NitroOTASignedPayload: Sendable {
++  public let bytes: Data
++  public let keyId: String
++  public let signature: String
++  public init(bytes: Data, keyId: String, signature: String) {
++    self.bytes = bytes
++    self.keyId = keyId
++    self.signature = signature
++  }
++}
++
++/// Immutable identity and role-specific pinned SPKI DER keys from native configuration.
++public final class NitroOTAVerifier: Sendable {
++  public let runtimeFingerprint: String
++  let scope: String
++  private let platform: String, application: String, environment: String, channel: String, format: String, framework: String
++  private let releaseKeys: [String: Data], deploymentKeys: [String: Data]
++  private static let releasePattern = #"\{"application":\{"platform":"(ios|android)","publicId":"(app_pub_[A-Za-z0-9_-]{16,80})"\},"artifacts":\[\{"artifactId":"(sha256:[a-f0-9]{64})","contentType":"([\x20-\x21\x23-\x5B\x5D-\x7E]{1,255})","kind":"bundle","path":"(sha256/[a-f0-9]{2}/[a-f0-9]{64})","sha256":"([a-f0-9]{64})","size":([1-9][0-9]{0,15})\}\],"createdAt":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{3})?Z)","keyId":"([A-Za-z0-9][A-Za-z0-9._:-]{0,127})","releaseId":"(rel_[A-Za-z0-9_-]{8,80})","runtime":\{"bundleFormat":"([\x20-\x21\x23-\x5B\x5D-\x7E]{1,80})","fingerprint":"(sha256:[a-f0-9]{64})","frameworkId":"(sha256:[a-f0-9]{64})"\},"schemaVersion":1,"source":\{"buildId":"([\x20-\x21\x23-\x5B\x5D-\x7E]{1,128})","commit":"([\x20-\x21\x23-\x5B\x5D-\x7E]{1,128})"\}\}"#
++  private static let deploymentPattern = #"\{"applicationPublicId":"(app_pub_[A-Za-z0-9_-]{16,80})","channel":"([a-z0-9]+(?:-[a-z0-9]+)*)","deploymentId":"(dep_[A-Za-z0-9_-]{8,80})","environment":"([a-z0-9]+(?:-[a-z0-9]+)*)","expiresAt":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{3})?Z)","issuedAt":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{3})?Z)","keyId":"([A-Za-z0-9][A-Za-z0-9._:-]{0,127})","platform":"(ios|android)","policy":\{(?:"approvalId":"([\x20-\x21\x23-\x5B\x5D-\x7E]{1,128})",)?"changeClass":"(bug-fix|feature|ui-only|asset-only|security-patch)","distributionProfile":"(internal|app-store-public|google-play-public)"(?:,"policyVersion":"([\x20-\x21\x23-\x5B\x5D-\x7E]{1,80})")?\},"releaseId":"(rel_[A-Za-z0-9_-]{8,80})","rollout":\{"id":"(rollout_[A-Za-z0-9_-]{8,80})","paused":false,"percentage":100\},"runtimeFingerprint":"(sha256:[a-f0-9]{64})","schemaVersion":1,"sequence":([1-9][0-9]{0,15})\}"#
++  private static let spkiPrefix = Data([0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00])
++  public init(applicationPublicId: String, platform: String, environment: String, channel: String,
++              runtimeFingerprint: String, bundleFormat: String, frameworkId: String,
++              releaseKeys: [String: Data], deploymentKeys: [String: Data]) throws {
++    guard Self.matches(applicationPublicId, #"app_pub_[A-Za-z0-9_-]{16,80}"#),
++          platform == "ios",
++          Self.matches(environment, #"[a-z0-9]+(?:-[a-z0-9]+)*"#), environment.count <= 64,
++          Self.matches(channel, #"[a-z0-9]+(?:-[a-z0-9]+)*"#), channel.count <= 64,
++          Self.matches(runtimeFingerprint, #"sha256:[a-f0-9]{64}"#), Self.matches(frameworkId, #"sha256:[a-f0-9]{64}"#),
++          bundleFormat == "hermes-hbc-v1", !releaseKeys.isEmpty, !deploymentKeys.isEmpty else {
++      throw NitroOTABootError.invalidMetadata
++    }
++    for (id, key) in Array(releaseKeys) + Array(deploymentKeys) {
++      guard Self.matches(id, #"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"#) else { throw NitroOTABootError.invalidMetadata }
++      _ = try Self.publicKey(key)
++    }
++    self.application = applicationPublicId
++    self.platform = platform
++    self.environment = environment
++    self.channel = channel
++    self.runtimeFingerprint = runtimeFingerprint
++    self.format = bundleFormat
++    self.framework = frameworkId
++    self.releaseKeys = releaseKeys
++    self.deploymentKeys = deploymentKeys
++    self.scope = [applicationPublicId, platform, environment, channel].joined(separator: "|")
++  }
++
++  private static func matches(_ value: String, _ pattern: String) -> Bool {
++    (try? captures(value, pattern)) != nil
++  }
++
++  /// A deliberately narrow grammar: ordered protocol-v1 keys, one bundle,
++  /// ASCII unescaped strings, decimal safe integers and UTC timestamps.
++  /// No duplicate keys, unknown fields, coercion or JSON reserialization.
++  private static func captures(_ value: String, _ pattern: String) throws -> [String] {
++    let regex = try NSRegularExpression(pattern: "\\A" + pattern + "\\z")
++    let range = NSRange(value.startIndex..., in: value)
++    guard let match = regex.firstMatch(in: value, range: range), match.range == range else {
++      throw NitroOTABootError.invalidMetadata
++    }
++    return (1..<match.numberOfRanges).map { index in
++      Range(match.range(at: index), in: value).map { String(value[$0]) } ?? ""
++    }
++  }
++
++  private static func publicKey(_ der: Data) throws -> Curve25519.Signing.PublicKey {
++    guard der.count == 44, der.prefix(12) == spkiPrefix else { throw NitroOTABootError.invalidMetadata }
++    return try Curve25519.Signing.PublicKey(rawRepresentation: der.suffix(32))
++  }
++
++  private static func authenticated(_ input: NitroOTASignedPayload, keys: [String: Data]) throws -> String {
++    guard input.bytes.count > 0, input.bytes.count <= 16384,
++          input.bytes.allSatisfy({ (32...126).contains($0) }),
++          let key = keys[input.keyId], matches(input.signature, #"[A-Za-z0-9_-]{86}"#),
++          let sig = Data(base64Encoded: input.signature.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") + "=="),
++          sig.count == 64,
++          sig.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == input.signature,
++          try publicKey(key).isValidSignature(sig, for: input.bytes),
++          let text = String(data: input.bytes, encoding: .ascii) else { throw NitroOTABootError.invalidMetadata }
++    return text
++  }
++
++  private static func date(_ value: String) throws -> Date {
++    let formatter = DateFormatter()
++    formatter.locale = Locale(identifier: "en_US_POSIX")
++    formatter.calendar = Calendar(identifier: .gregorian)
++    formatter.timeZone = TimeZone(secondsFromGMT: 0)
++    formatter.isLenient = false
++    formatter.dateFormat = value.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'" : "yyyy-MM-dd'T'HH:mm:ss'Z'"
++    guard let result = formatter.date(from: value), formatter.string(from: result) == value else {
++      throw NitroOTABootError.invalidMetadata
++    }
++    return result
++  }
++
++  /// Only the store consumes this internal result. The signed bytes are parsed
++  /// after authentication; the caller cannot supply independent release metadata.
++  func verify(release: NitroOTASignedPayload, deployment: NitroOTASignedPayload) throws -> (NitroOTARelease, Int64) {
++    let r = try Self.captures(Self.authenticated(release, keys: releaseKeys), Self.releasePattern)
++    let d = try Self.captures(Self.authenticated(deployment, keys: deploymentKeys), Self.deploymentPattern)
++    // r: platform, app, artifactId, contentType, path, digest, size, createdAt, keyId, releaseId, format, fp, framework, buildId, commit
++    // d: app, channel, deploymentId, environment, expires, issued, keyId, platform, approval, change, profile, policyVersion, releaseId, rolloutId, fp, sequence
++    let issued = try Self.date(d[5]), expires = try Self.date(d[4])
++    let now = Date()
++    guard try Self.date(r[7]) <= now, issued <= now, now < expires, issued < expires,
++          r[0] == platform, r[1] == application, r[8] == release.keyId,
++          r[10] == format, r[11] == runtimeFingerprint, r[12] == framework,
++          r[2] == "sha256:" + r[5], r[4] == "sha256/" + r[5].prefix(2) + "/" + r[5],
++          let size = Int64(r[6]), size > 0, size <= 9_007_199_254_740_991,
++          d[0] == application, d[1] == channel, d[3] == environment, d[6] == deployment.keyId,
++          d[7] == platform, d[12] == r[9], d[14] == runtimeFingerprint,
++          (d[10] == "internal" || (!d[8].isEmpty && !d[11].isEmpty &&
++            d[10] == (platform == "ios" ? "app-store-public" : "google-play-public"))),
++          let sequence = Int64(d[15]), sequence > 0, sequence <= 9_007_199_254_740_991 else {
++      throw NitroOTABootError.invalidMetadata
++    }
++    return (NitroOTARelease(releaseId: r[9], runtimeFingerprint: runtimeFingerprint, sha256: r[2], size: size), sequence)
 +  }
 +}
 diff --git a/Sources/NitroUIRuntime/NitroUIAppDelegate.swift b/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
@@ -777,10 +922,10 @@ index 0000000..61e16a5
 +}
 diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java
 new file mode 100644
-index 0000000..89fab39
+index 0000000..7de8d48
 --- /dev/null
 +++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,397 @@
 +package com.margelo.nitroui.runtime;
 +
 +import java.io.File;
@@ -841,6 +986,7 @@ index 0000000..89fab39
 +
 +  private static final class State {
 +    Release active, previous, pending;
++    long highestSequence;
 +    String phase, attemptId;
 +    final Set<String> rejected = new LinkedHashSet<>();
 +    void clearPending() { pending = null; phase = null; attemptId = null; }
@@ -849,27 +995,29 @@ index 0000000..89fab39
 +  private interface Transaction<T> { T run(State state) throws IOException; }
 +  private final Path root, journal;
 +  private final String fingerprint;
++  private final NitroOTAVerifier verifier;
 +  private boolean didBegin;
 +  private Selection selected;
 +  // Keep the lease and its channel alive for the lifetime of this process.
 +  private FileChannel bootLeaseChannel;
 +  private FileLock bootLease;
 +
-+  public NitroOTABootStore(File otaDirectory, String runtimeFingerprint) throws IOException {
-+    if (!digest(runtimeFingerprint)) throw new IOException("Invalid runtime fingerprint");
++  public NitroOTABootStore(File otaDirectory, NitroOTAVerifier verifier) throws IOException {
++    if (verifier == null || !digest(verifier.runtimeFingerprint)) throw new IOException("Invalid runtime fingerprint");
 +    Files.createDirectories(otaDirectory.toPath());
 +    root = otaDirectory.toPath().toRealPath();
 +    journal = root.resolve("boot-state-v1.txt");
-+    fingerprint = runtimeFingerprint;
++    fingerprint = verifier.runtimeFingerprint;
++    this.verifier = verifier;
 +  }
 +
 +  /** Production entry point; do not follow an OTA-directory symlink. */
-+  public static NitroOTABootStore openAppPrivate(File filesDir, String runtimeFingerprint) throws IOException {
++  public static NitroOTABootStore openAppPrivate(File filesDir, NitroOTAVerifier verifier) throws IOException {
 +    Path ota = filesDir.toPath().toRealPath().resolve("ota");
 +    if (!Files.exists(ota, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(ota);
 +    if (!Files.isDirectory(ota, LinkOption.NOFOLLOW_LINKS) || !ota.toRealPath().equals(ota))
 +      throw new IOException("Invalid app-private OTA directory");
-+    return new NitroOTABootStore(ota.toFile(), runtimeFingerprint);
++    return new NitroOTABootStore(ota.toFile(), verifier);
 +  }
 +
 +  public File getRoot() { return root.toFile(); }
@@ -879,16 +1027,21 @@ index 0000000..89fab39
 +    return root.resolve("releases").resolve(release.sha256.substring(7)).resolve("main.hbc").toFile();
 +  }
 +
-+  /** Caller must first verify the signed release and deployment authorization. */
-+  public synchronized void stageVerifiedRelease(Release release) throws IOException {
-+    verifyArtifact(release);
++  /** Authenticate both signed payloads and commit sequence and stage atomically. */
++  public synchronized void stageSignedRelease(NitroOTAVerifier.SignedPayload signedRelease,
++      NitroOTAVerifier.SignedPayload signedDeployment) throws IOException {
 +    transaction(state -> {
++      NitroOTAVerifier.Verified verified = verifier.verify(signedRelease, signedDeployment);
++      Release release = verified.release;
++      if (verified.sequence <= state.highestSequence) throw new IOException("Deployment sequence replay");
++      verifyArtifact(release);
 +      if (state.pending != null || (state.active != null && state.active.releaseId.equals(release.releaseId))
 +          || state.rejected.contains(release.releaseId) || state.rejected.size() >= 256)
 +        throw new IOException("Release already pending or active");
 +      if (state.previous != null && state.previous.releaseId.equals(release.releaseId))
 +        throw new IOException("Use rollback for the previous release");
 +      state.pending = release;
++      state.highestSequence = verified.sequence;
 +      state.phase = "staged";
 +      state.attemptId = null;
 +      return null;
@@ -1103,8 +1256,11 @@ index 0000000..89fab39
 +      data.flip();
 +      lines = StandardCharsets.UTF_8.newDecoder().decode(data).toString().split("\n", -1);
 +    }
-+    if (lines.length != 9 || !"1".equals(lines[0]) || !digest(lines[1]) || !lines[8].isEmpty())
-+      throw new IOException("Invalid journal schema");
++    if (lines.length != 11 || !"2".equals(lines[0]) || !digest(lines[1]) || !lines[10].isEmpty()
++        || !verifier.scope.equals(lines[8]) || !lines[9].matches("0|[1-9][0-9]{0,15}"))
++      throw new IOException("Invalid journal schema or identity");
++    state.highestSequence = Long.parseLong(lines[9]);
++    if (state.highestSequence > MAX_SAFE_SIZE) throw new IOException("Invalid sequence");
 +    if (!fingerprint.equals(lines[1])) return state;
 +    state.active = decodeRelease(lines[2]);
 +    state.previous = decodeRelease(lines[3]);
@@ -1130,6 +1286,8 @@ index 0000000..89fab39
 +          || (state.attemptId != null && !state.attemptId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")))
 +        throw new IOException("Invalid pending journal");
 +    }
++    if (state.highestSequence == 0 && (state.active != null || state.previous != null || state.pending != null || !state.rejected.isEmpty()))
++      throw new IOException("Unverified boot journal");
 +    return state;
 +  }
 +
@@ -1147,10 +1305,10 @@ index 0000000..89fab39
 +  }
 +
 +  private void persist(State state) throws IOException {
-+    String content = "1\n" + fingerprint + "\n" + encodeRelease(state.active) + "\n"
++    String content = "2\n" + fingerprint + "\n" + encodeRelease(state.active) + "\n"
 +      + encodeRelease(state.previous) + "\n" + encodeRelease(state.pending) + "\n"
 +      + (state.phase == null ? "" : state.phase) + "\n" + (state.attemptId == null ? "" : state.attemptId)
-+      + "\n" + String.join(",", state.rejected) + "\n";
++      + "\n" + String.join(",", state.rejected) + "\n" + verifier.scope + "\n" + state.highestSequence + "\n";
 +    Path temporary = Files.createTempFile(root, ".boot-state-", ".tmp");
 +    try {
 +      try (FileChannel file = FileChannel.open(temporary, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
@@ -1163,5 +1321,133 @@ index 0000000..89fab39
 +    } finally {
 +      Files.deleteIfExists(temporary);
 +    }
++  }
++}
+diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java
+new file mode 100644
+index 0000000..5002c80
+--- /dev/null
++++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java
+@@ -0,0 +1,122 @@
++package com.margelo.nitroui.runtime;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.security.KeyFactory;
++import java.security.PublicKey;
++import java.security.Signature;
++import java.security.GeneralSecurityException;
++import java.security.spec.X509EncodedKeySpec;
++import java.time.Instant;
++import java.util.Base64;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.regex.Pattern;
++import java.util.regex.Matcher;
++
++/** Verifies the exact bytes signed by @ota/security. No native JCS claim. */
++public final class NitroOTAVerifier {
++  private static final long MAX_SAFE = 9007199254740991L;
++  private static final String RELEASE = "\\{\"application\":\\{\"platform\":\"(ios|android)\",\"publicId\":\"(app_pub_[A-Za-z0-9_-]{16,80})\"\\},\"artifacts\":\\[\\{\"artifactId\":\"(sha256:[a-f0-9]{64})\",\"contentType\":\"([\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]{1,255})\",\"kind\":\"bundle\",\"path\":\"(sha256/[a-f0-9]{2}/[a-f0-9]{64})\",\"sha256\":\"([a-f0-9]{64})\",\"size\":([1-9][0-9]{0,15})\\}\\],\"createdAt\":\"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{3})?Z)\",\"keyId\":\"([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\",\"releaseId\":\"(rel_[A-Za-z0-9_-]{8,80})\",\"runtime\":\\{\"bundleFormat\":\"([\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]{1,80})\",\"fingerprint\":\"(sha256:[a-f0-9]{64})\",\"frameworkId\":\"(sha256:[a-f0-9]{64})\"\\},\"schemaVersion\":1,\"source\":\\{\"buildId\":\"([\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]{1,128})\",\"commit\":\"([\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]{1,128})\"\\}\\}";
++  private static final String DEPLOYMENT = "\\{\"applicationPublicId\":\"(app_pub_[A-Za-z0-9_-]{16,80})\",\"channel\":\"([a-z0-9]+(?:-[a-z0-9]+)*)\",\"deploymentId\":\"(dep_[A-Za-z0-9_-]{8,80})\",\"environment\":\"([a-z0-9]+(?:-[a-z0-9]+)*)\",\"expiresAt\":\"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{3})?Z)\",\"issuedAt\":\"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{3})?Z)\",\"keyId\":\"([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\",\"platform\":\"(ios|android)\",\"policy\":\\{(?:\"approvalId\":\"([\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]{1,128})\",)?\"changeClass\":\"(bug-fix|feature|ui-only|asset-only|security-patch)\",\"distributionProfile\":\"(internal|app-store-public|google-play-public)\"(?:,\"policyVersion\":\"([\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]{1,80})\")?\\},\"releaseId\":\"(rel_[A-Za-z0-9_-]{8,80})\",\"rollout\":\\{\"id\":\"(rollout_[A-Za-z0-9_-]{8,80})\",\"paused\":false,\"percentage\":100\\},\"runtimeFingerprint\":\"(sha256:[a-f0-9]{64})\",\"schemaVersion\":1,\"sequence\":([1-9][0-9]{0,15})\\}";
++  private static final byte[] PREFIX = {0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00};
++  public final String runtimeFingerprint;
++  final String scope;
++  private final String platform, application, environment, channel, format, framework;
++  private final Map<String, PublicKey> releaseKeys, deploymentKeys;
++
++  public static final class SignedPayload {
++    private final byte[] bytes;
++    public final String keyId, signature;
++    public SignedPayload(byte[] bytes, String keyId, String signature) {
++      this.bytes = bytes.clone(); this.keyId = keyId; this.signature = signature;
++    }
++  }
++  static final class Verified {
++    final NitroOTABootStore.Release release;
++    final long sequence;
++    private Verified(NitroOTABootStore.Release release, long sequence) { this.release = release; this.sequence = sequence; }
++  }
++
++  public NitroOTAVerifier(String applicationPublicId, String platform, String environment, String channel,
++      String runtimeFingerprint, String bundleFormat, String frameworkId,
++      Map<String, byte[]> releaseKeys, Map<String, byte[]> deploymentKeys) throws IOException {
++    if (!matches(applicationPublicId, "app_pub_[A-Za-z0-9_-]{16,80}") ||
++        !"android".equals(platform) || !matches(environment, "[a-z0-9]+(?:-[a-z0-9]+)*") || environment.length() > 64 ||
++        !matches(channel, "[a-z0-9]+(?:-[a-z0-9]+)*") || channel.length() > 64 ||
++        !matches(runtimeFingerprint, "sha256:[a-f0-9]{64}") || !matches(frameworkId, "sha256:[a-f0-9]{64}") ||
++        !"hermes-hbc-v1".equals(bundleFormat)) throw new IOException("Invalid native identity");
++    this.application = applicationPublicId; this.platform = platform; this.environment = environment;
++    this.channel = channel; this.runtimeFingerprint = runtimeFingerprint; this.format = bundleFormat;
++    this.framework = frameworkId;
++    this.scope = String.join("|", application, platform, environment, channel);
++    this.releaseKeys = importKeys(releaseKeys); this.deploymentKeys = importKeys(deploymentKeys);
++  }
++  private static boolean matches(String value, String pattern) { return value != null && value.matches(pattern); }
++  private static Map<String, PublicKey> importKeys(Map<String, byte[]> keys) throws IOException {
++    if (keys == null || keys.isEmpty()) throw new IOException("No trusted signing keys");
++    Map<String, PublicKey> result = new HashMap<>();
++    try {
++      // No provider fallback or downgrade: Android must actually provide Ed25519.
++      KeyFactory factory = KeyFactory.getInstance("Ed25519");
++      Signature.getInstance("Ed25519");
++      for (Map.Entry<String, byte[]> entry : keys.entrySet()) {
++        byte[] der = entry.getValue();
++        if (!matches(entry.getKey(), "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}") || der == null || der.length != 44 ||
++            !Arrays.equals(PREFIX, Arrays.copyOf(der, 12))) throw new IOException("Invalid Ed25519 SPKI DER");
++        result.put(entry.getKey(), factory.generatePublic(new X509EncodedKeySpec(der.clone())));
++      }
++      return Collections.unmodifiableMap(result);
++    } catch (GeneralSecurityException e) { throw new IOException("Ed25519 provider unavailable or invalid key", e); }
++  }
++  private static String authenticate(SignedPayload input, Map<String, PublicKey> keys) throws IOException {
++    if (input == null || input.bytes.length == 0 || input.bytes.length > 16384 ||
++        !matches(input.signature, "[A-Za-z0-9_-]{86}") || !keys.containsKey(input.keyId))
++      throw new IOException("Invalid signed payload");
++    for (byte b : input.bytes) if (b < 32 || b > 126) throw new IOException("Unsupported signed JSON encoding");
++    try {
++      byte[] sig = Base64.getUrlDecoder().decode(input.signature);
++      if (sig.length != 64 || !Base64.getUrlEncoder().withoutPadding().encodeToString(sig).equals(input.signature))
++        throw new IOException("Noncanonical signature encoding");
++      Signature verifier = Signature.getInstance("Ed25519");
++      verifier.initVerify(keys.get(input.keyId));
++      verifier.update(input.bytes);
++      if (!verifier.verify(sig)) throw new IOException("Invalid signature");
++      return new String(input.bytes, StandardCharsets.US_ASCII);
++    } catch (GeneralSecurityException | IllegalArgumentException e) { throw new IOException("Signature verification failed", e); }
++  }
++  private static Matcher parse(String input, String pattern) throws IOException {
++    Matcher m = Pattern.compile(pattern).matcher(input);
++    if (!m.matches()) throw new IOException("Unsupported or malformed protocol payload");
++    return m;
++  }
++  private static Instant date(String value) throws IOException {
++    try {
++      Instant instant = Instant.parse(value);
++      // Instant.parse accepts leap seconds/24:00; only canonical real dates here.
++      String normalized = instant.toString();
++      if (!value.equals(normalized) && !(value.endsWith(".000Z") && normalized.equals(value.substring(0, value.length()-5)+"Z")))
++        throw new IOException("Invalid timestamp");
++      return instant;
++    } catch (java.time.DateTimeException e) { throw new IOException("Invalid timestamp", e); }
++  }
++
++  Verified verify(SignedPayload release, SignedPayload deployment) throws IOException {
++    Matcher r = parse(authenticate(release, releaseKeys), RELEASE), d = parse(authenticate(deployment, deploymentKeys), DEPLOYMENT);
++    Instant now = Instant.now(), issued = date(d.group(6)), expires = date(d.group(5));
++    long size = Long.parseLong(r.group(7)), sequence = Long.parseLong(d.group(16));
++    if (date(r.group(8)).isAfter(now) || issued.isAfter(now) || !expires.isAfter(now) || !expires.isAfter(issued) ||
++        !platform.equals(r.group(1)) || !application.equals(r.group(2)) || !release.keyId.equals(r.group(9)) ||
++        !format.equals(r.group(11)) || !runtimeFingerprint.equals(r.group(12)) || !framework.equals(r.group(13)) ||
++        !r.group(3).equals("sha256:" + r.group(6)) || !r.group(5).equals("sha256/" + r.group(6).substring(0,2) + "/" + r.group(6)) ||
++        size <= 0 || size > MAX_SAFE || !application.equals(d.group(1)) || !channel.equals(d.group(2)) ||
++        !environment.equals(d.group(4)) || !deployment.keyId.equals(d.group(7)) || !platform.equals(d.group(8)) ||
++        !r.group(10).equals(d.group(13)) || !runtimeFingerprint.equals(d.group(15)) ||
++        (!"internal".equals(d.group(11)) && (d.group(9) == null || d.group(12) == null ||
++          !d.group(11).equals("ios".equals(platform) ? "app-store-public" : "google-play-public"))) ||
++        sequence <= 0 || sequence > MAX_SAFE) throw new IOException("Release/deployment identity, lifetime or artifact mismatch");
++    return new Verified(new NitroOTABootStore.Release(r.group(10), runtimeFingerprint, r.group(3), size), sequence);
 +  }
 +}

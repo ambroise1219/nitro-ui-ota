@@ -7,19 +7,28 @@ struct SwiftBootStoreHarness {
     do {
       let args = Array(CommandLine.arguments.dropFirst())
       let root = URL(fileURLWithPath: args[0], isDirectory: true)
-      let store = try NitroOTABootStore(root: root, runtimeFingerprint: args[1])
+      let env = ProcessInfo.processInfo.environment
+      let verifier = try NitroOTAVerifier(applicationPublicId: "app_pub_0123456789abcdef", platform: "ios",
+        environment: "production", channel: env["OTA_TEST_CHANNEL"] ?? "stable", runtimeFingerprint: args[1],
+        bundleFormat: "hermes-hbc-v1", frameworkId: "sha256:" + String(repeating: "c", count: 64),
+        releaseKeys: ["release-key": Data(base64Encoded: env["OTA_TEST_RELEASE_KEY"]!)!],
+        deploymentKeys: ["deployment-key": Data(base64Encoded: env["OTA_TEST_DEPLOYMENT_KEY"]!)!])
+      let store = try NitroOTABootStore(root: root, verifier: verifier)
       let command = args[2]
-      func release() -> NitroOTARelease {
-        NitroOTARelease(releaseId: args[3], runtimeFingerprint: args[1],
-                        sha256: args[4], size: Int64(args[5])!)
+      func stage() throws {
+        guard let releaseBytes = Data(base64Encoded: args[4]), let deploymentBytes = Data(base64Encoded: args[7]) else {
+          throw NitroOTABootError.invalidMetadata
+        }
+        try store.stageSignedRelease(release: NitroOTASignedPayload(bytes: releaseBytes, keyId: args[5], signature: args[6]),
+          deployment: NitroOTASignedPayload(bytes: deploymentBytes, keyId: args[8], signature: args[9]))
       }
       func printBoot(_ boot: NitroOTABootSelection?) {
         if let boot { print("\(boot.release.releaseId) \(boot.attemptId == nil ? "active" : "pending")") }
         else { print("embedded") }
       }
       switch command {
-      case "stage":
-        try store.stageVerifiedRelease(release())
+      case "stage", "stage-raw":
+        try stage()
         print("staged")
       case "activate":
         try store.activateOnNextLaunch(releaseId: args[3])
@@ -29,13 +38,13 @@ struct SwiftBootStoreHarness {
         print("rolled-back")
       case "external-rollback":
         guard try store.beginBoot() != nil else { throw NitroOTABootError.invalidTransition }
-        let other = try NitroOTABootStore(root: root, runtimeFingerprint: args[1])
+        let other = try NitroOTABootStore(root: root, verifier: verifier)
         try other.rollbackToPrevious()
         guard try store.beginBoot() == nil else { throw NitroOTABootError.invalidTransition }
         print("embedded")
       case "stage-after-boot":
         let before = try store.beginBoot()
-        try store.stageVerifiedRelease(release())
+        try stage()
         try store.activateOnNextLaunch(releaseId: args[3])
         guard try store.beginBoot() == before else { throw NitroOTABootError.invalidTransition }
         printBoot(before)
