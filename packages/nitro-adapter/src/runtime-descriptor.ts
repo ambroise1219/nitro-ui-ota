@@ -33,7 +33,37 @@ function isSortedUnique(values: string[]): boolean {
   return true
 }
 
+/** Runtime descriptors are a public, closed schema, not an arbitrary metadata envelope. */
+function assertKeys(value: unknown, allowed: readonly string[], path: string): asserts value is RecordValue {
+  if (!isRecord(value)) throw new Error('Invalid runtime descriptor object at ' + path + '.')
+  for (const key of Reflect.ownKeys(value)) {
+    const property = Object.getOwnPropertyDescriptor(value, key)
+    if (typeof key !== 'string' || !allowed.includes(key) || !property?.enumerable || !('value' in property)) {
+      throw new Error('Unknown or unsupported runtime descriptor property at ' + path + '.')
+    }
+  }
+}
+
+function assertDescriptorShape(value: unknown): void {
+  assertKeys(value, ['schemaVersion', 'application', 'platform', 'nativeBuild', 'runtime', 'fingerprint'], '$')
+  assertKeys(value.application, ['id', 'bundleIdentifier'], 'application')
+  assertKeys(value.platform, ['os', 'architectures', 'minimumOsVersion'], 'platform')
+  assertKeys(value.nativeBuild, ['version', 'build', 'configurationSha256', 'signing', 'compatibilityRevision'], 'nativeBuild')
+  assertKeys(value.nativeBuild.signing, ['profile', 'teamId', 'applicationIdentifierPrefix', 'packageName', 'certificateSha256'], 'nativeBuild.signing')
+  assertKeys(value.runtime, ['bundleFormat', 'nitroUI', 'reactVersion', 'nativeModules', 'hermes', 'build', 'assets', 'manifest'], 'runtime')
+  const runtime = value.runtime
+  assertKeys(runtime.nitroUI, ['cliVersion', 'bundlerVersion', 'coreVersion', 'runtimeVersion', 'rendererVersion', 'navigationVersion', 'layoutVersion', 'layoutProviderVersion', 'networkingVersion', 'hermesPackageVersion'], 'runtime.nitroUI')
+  assertKeys(runtime.hermes, ['frameworkId', 'frameworkSourceSha256', 'compilerVersion', 'compilerSha256', 'bytecodeVersion', 'compilerFlags', 'staticCompilerVersion', 'staticCompilerSha256', 'staticCompilerFlags'], 'runtime.hermes')
+  assertKeys(runtime.build, ['packageManager', 'bunVersion', 'lockfileSha256', 'patches', 'plugins', 'reactCompiler'], 'runtime.build')
+  assertKeys(runtime.assets, ['resolverVersion', 'nativeAssetsSha256'], 'runtime.assets')
+  assertKeys(runtime.manifest, ['schemaVersion'], 'runtime.manifest')
+  if (!Array.isArray(runtime.nativeModules) || !Array.isArray(runtime.build.patches)) throw new Error('Runtime descriptor inventories must be arrays.')
+  for (const entry of runtime.nativeModules) assertKeys(entry, ['name', 'packageName', 'version', 'sourceSha256'], 'runtime.nativeModules')
+  for (const entry of runtime.build.patches) assertKeys(entry, ['path', 'sha256'], 'runtime.build.patches')
+}
+
 export function runtimeFingerprintPayload(descriptor: Omit<RuntimeDescriptor, 'fingerprint'> | RuntimeDescriptor): unknown {
+  assertDescriptorShape(descriptor)
   const compatibilityRevision = descriptor.nativeBuild.compatibilityRevision
   if (compatibilityRevision !== undefined && !isString(compatibilityRevision)) {
     throw new Error('nativeBuild.compatibilityRevision must be a non-empty string when supplied.')
@@ -65,6 +95,7 @@ export function createRuntimeDescriptor(
 }
 
 export function validateRuntimeDescriptor(value: unknown): RuntimeDescriptor {
+  assertDescriptorShape(value)
   if (!isRecord(value)) throw new Error('Runtime descriptor must be a JSON object.')
   if (value.schemaVersion !== RUNTIME_DESCRIPTOR_SCHEMA_VERSION) {
     throw new Error(`Unsupported runtime descriptor schema ${String(value.schemaVersion)}.`)
@@ -265,5 +296,5 @@ export async function readRuntimeDescriptor(path: string): Promise<RuntimeDescri
 }
 
 export function serializeRuntimeDescriptor(descriptor: RuntimeDescriptor): string {
-  return prettyCanonicalJson(descriptor)
+  return prettyCanonicalJson(validateRuntimeDescriptor(descriptor))
 }
