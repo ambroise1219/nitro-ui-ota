@@ -1,5 +1,7 @@
 # Threat model
 
+This document describes security objectives, not a certification. See the implementation status and residual risks below, and [the attestation contract](attestation.md).
+
 ## 1. Invariants de sécurité
 
 1. Aucun code n'est activé avant vérification cryptographique, intégrité, application, plateforme et runtime.
@@ -32,7 +34,7 @@
 - Control Plane → S3 : clés d'objet content-addressed, URLs pré-signées et validation des checksums.
 - Réseau → client : HTTPS, mais aucune confiance dans le transport seul.
 - Client → runtime natif : frontière critique; vérification et activation exécutées nativement avant Hermes.
-- Console Juridicto → BFF → Control Plane : assertion signée courte; aucun header utilisateur non vérifié.
+- Console Juridicto → BFF → Control Plane : proxy same-origin avec session, CSRF et jetons serveur distincts/scopés; aucun header utilisateur non vérifié.
 
 ## 4. Menaces et protections
 
@@ -51,7 +53,7 @@
 | Coupure réseau pendant download | Fichier incomplet | Dossier staging, reprise/abandon, hash final, pointeur atomique seulement après validation. |
 | Crash au premier démarrage | Application inutilisable | Marqueur de tentative natif, confirmation de santé, rollback au lancement suivant. |
 | Rollback malveillant | Retour à un code vulnérable | Déploiement signé monotone, rôle séparé, motif et audit; vérifier révocation de la release ciblée. |
-| Installation ID falsifié | Métriques/cohortes manipulées | ID aléatoire pseudonyme, HMAC côté serveur, limites de débit; attestation forte optionnelle plus tard. |
+| Installation ID falsifié | Métriques/cohortes manipulées | ID aléatoire pseudonyme, HMAC côté serveur, limites de débit; attestation liée à la requête obligatoire en production; l’identité d’installation Android reste déclarative. |
 | Pipeline CI compromis | Publication d'un artefact malveillant | Provenance du build, permissions CI minimales, secrets séparés, signature uniquement après validation. |
 | Violation des règles store | Rejet ou retrait de l'application | Profil de distribution par plateforme, classification de changement, blocage des changements natifs/fonctionnels interdits. |
 
@@ -75,7 +77,7 @@ Le bundle précédent reste disponible jusqu'à confirmation du nouveau démarra
 
 ## 8. Vie privée et télémétrie
 
-L'identifiant d'installation est généré aléatoirement et stocké dans le Keychain/Keystore. Aucune donnée personnelle, identifiant matériel ou donnée métier n'est nécessaire. Les événements portent un type, un horodatage, des IDs de release/deployment et un code d'erreur. La rétention est configurable et documentée.
+L'identifiant d'installation est généré aléatoirement et stocké dans le Keychain/Keystore. Aucune donnée personnelle, identifiant matériel ou donnée métier n'est nécessaire. Les événements portent un type, un horodatage, des IDs de release/deployment et un code d'erreur. La rétention automatisée n’est pas livrée; l’intégrateur doit définir la politique de conservation.
 
 ## 9. Réponse à incident
 
@@ -87,3 +89,13 @@ L'identifiant d'installation est généré aléatoirement et stocké dans le Key
 6. Si la racine de confiance ou le runtime natif est compromis, publier une nouvelle version store.
 
 Les actions d'urgence sont auditées et requièrent des permissions distinctes.
+
+
+## 10. Implementation status and residual risks
+
+- PostgreSQL tenant RLS, application/project checks, restricted admin/client/attestation/token roles, immutable manifests and delivery receipts are implemented and exercised on a disposable real database. Database credentials and same-user host compromise are outside the RLS threat boundary.
+- Bearer tokens are hashed and scoped. Full identity federation/MFA, automated keyset distribution/revocation, HSM signing and generic mutation idempotency are not implemented. The current server signs with a configured active key and the clients use explicit trusted key maps. Pause and a new signed deployment cannot invalidate already downloaded/staged bundles or already issued capabilities.
+- Server-side storage revalidation and short-lived digest capabilities are implemented; direct S3 presigning, bucket IAM and real S3 concurrency/durability still require acceptance. Capability URLs are bearer secrets; sharing one grants access to that digest until expiry.
+- Client-core reference staging verifies signatures and hashes, durably stores sequence and activation state, and runs real process-death tests. The native patch verifies both signed payloads at stage and rechecks bytes during boot, but assumes private journal integrity; it is not a full native downloader or attestation bridge. A native renderer opens a pathname, leaving a residual verification/use race on compromised storage. First visible root is not a proof of long-term health. Deleting or restoring old local state can undermine the high-water sequence.
+- Attestation proves the configured app/request at the provider boundary, not hardware-level proof of every telemetry claim. Event receipts constrain reported deployments and health signals but cannot eliminate dishonest or compromised-client reports. Google device/account risk and Apple receipt fraud checks are not wired into the default server.
+- Security review and load tests, real devices, real S3 and store-policy evaluation remain production gates. See [operations](../operations/vertical-ota.md).
