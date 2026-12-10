@@ -1,0 +1,16 @@
+{
+  "name": "@ota/client-core",
+  "version": "0.1.0",
+  "description": "Runtime adapter contract and safe OTA boot lifecycle state machine",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
