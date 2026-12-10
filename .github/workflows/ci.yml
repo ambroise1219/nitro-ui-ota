@@ -87,8 +87,8 @@ jobs:
       - name: Typecheck workspaces
         run: bun run --filter '*' --if-present typecheck
 
-      - name: Test
-        run: bun test --pass-with-no-tests
-
       - name: Build workspaces
         run: bun run --filter '*' --if-present build
+
+      - name: Test
+        run: bun test --pass-with-no-tests

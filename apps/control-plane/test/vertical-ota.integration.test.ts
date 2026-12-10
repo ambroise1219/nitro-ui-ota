@@ -1,8 +1,8 @@
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "bun:test";
 import { Pool } from "pg";
@@ -12,7 +12,7 @@ import {
   type Application, type Channel, type Deployment, type ClientEvent, type Release,
 } from "@ota/protocol";
 import { createRuntimeDescriptor } from "@ota/nitroui-adapter/runtime-descriptor";
-import { hashBytes, signPayload, verifyPayload, type PublicKeySet } from "@ota/security";
+import { hashBytes, verifyPayload, type PublicKeySet } from "@ota/security";
 import { FileSystemArtifactStore } from "@ota/storage";
 import { LocalOtaClient } from "@ota/client-core/local";
 import { createAdminBearer, hashAdminBearer } from "../src/auth.js";
@@ -88,6 +88,25 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
         if (response.status !== expected) throw new Error(method + " " + path + ": expected " + expected + ", got " + response.status + " " + raw);
         return JSON.parse(raw) as T;
       }
+      const cli = fileURLToPath(new URL("../../../packages/cli/dist/bin/ota.js", import.meta.url));
+      const buildKeyPath = join(root, "build-key.pem");
+      await writeFile(buildKeyPath, buildKey.privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+      await writeFile(join(root, "ota.config.json"), JSON.stringify({
+        version: 1, release: { publicKeys: { [releaseKeyId]: releaseKey.publicKey.export({ type: "spki", format: "pem" }) } },
+      }));
+      async function runCli<T>(token: string, args: string[], executable = "node"): Promise<T> {
+        const child = Bun.spawn([executable, cli, ...args, "--json"], {
+          env: { ...process.env, OTA_API_URL: origin, OTA_TOKEN: token, OTA_BUILD_SIGNING_KEY_FILE: buildKeyPath },
+          stdout: "pipe", stderr: "pipe", cwd: root,
+        });
+        const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+        if (code !== 0) throw new Error("CLI " + args.slice(0, 2).join(" ") + " failed: " + out + " " + err);
+        expect(out).not.toContain(token);
+        const result = JSON.parse(out) as { ok: boolean; data: T };
+        expect(result.ok).toBe(true);
+        return result.data;
+      }
+      const nitroProject = process.env.NITRO_UI_PROJECT_ROOT;
       async function registerTenant(label: string) {
         const id = randomUUID();
         const token = createAdminBearer(id);
@@ -105,19 +124,42 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
         });
         buildTrust.set(app.id, new Map([[buildKeyId, buildKey.publicKey]]));
         const fixture = JSON.parse(await readFile(new URL("../../../packages/nitro-adapter/test/fixtures/runtime-input.json", import.meta.url), "utf8"));
-        const runtime = createRuntimeDescriptor({
+        let runtime = createRuntimeDescriptor({
           ...fixture, application: { id: app.id, bundleIdentifier: packageName },
           platform: { ...fixture.platform, os: "android" },
           nativeBuild: { ...fixture.nativeBuild, signing: { profile: "production", teamId: null, applicationIdentifierPrefix: null, packageName, certificateSha256: "sha256:" + certificate } },
         });
-        const descriptor = { schemaVersion: 1, applicationId: app.id, runtime, keyId: buildKeyId };
-        const signed = { ...descriptor, signature: signPayload(descriptor, buildKeyId, buildKey.privateKey) };
+        const nativeDir = join(root, "native-" + label);
+        const runtimePath = join(nativeDir, "runtime.json");
+        if (nitroProject && label === "alpha") {
+          // The fixture signing identity is intentionally not a device certificate.
+          // Compile the real project without changing its files or native signing.
+          const adapter = fileURLToPath(new URL("../../../packages/nitro-adapter/src/index.ts", import.meta.url));
+          const buildOptions = {
+            projectRoot: nitroProject, outputDirectory: nativeDir, mode: "native",
+            runtime: { applicationId: app.id, bundleIdentifier: packageName, platform: "android",
+              architectures: ["arm64-v8a"], minimumOsVersion: "26",
+              signing: { profile: "production", packageName, certificateSha256: "sha256:" + certificate },
+              nativeBuild: { version: "0.0.0", build: "1" } },
+          };
+          const child = Bun.spawn(["bun", "-e", "import { buildNitroBundle } from " + JSON.stringify(adapter) +
+            "; await buildNitroBundle(" + JSON.stringify(buildOptions) + ");"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+          const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+          if (code !== 0) throw new Error("Native fixture build failed: " + out + " " + err);
+          runtime = JSON.parse(await readFile(runtimePath, "utf8"));
+        } else {
+          await mkdir(nativeDir);
+          await writeFile(runtimePath, JSON.stringify(runtime));
+        }
+        const envelopePath = join(root, "envelope-" + label + ".json");
+        await runCli(token, ["runtime", "sign", runtimePath, buildKeyId, envelopePath]);
+        const signed = JSON.parse(await readFile(envelopePath, "utf8"));
         const base = "/api/v1/admin/applications/" + app.id;
-        await request("POST", base + "/runtimes", 201, token, { descriptor: signed });
-        const channels = await request<{items:Channel[]}>("GET", base + "/channels", 200, token);
+        await runCli(token, ["runtime", "register", envelopePath]);
+        const channels = await runCli<{items:Channel[]}>(token, ["channels", "list", app.id]);
         const channel = channels.items.find((c) => c.platform === "android" && c.environment === "production")!;
         expect(channel).toBeDefined();
-        return { id, app, base, token, runtime, packageName, channel, signed };
+        return { id, app, base, token, runtime, packageName, channel, signed, runtimePath, nativeDir };
       }
       const a = await registerTenant("alpha");
       const b = await registerTenant("beta");
@@ -128,20 +170,25 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
       const wrongRuntime = "sha256:" + "f".repeat(64);
       await request("POST", a.base + "/releases", 404, a.token, { platform: "android", runtimeFingerprint: wrongRuntime, sourceCommit: "bad", buildId: "bad" });
 
-      async function publish(bytes: Buffer, buildId: string): Promise<{ release: Release; deployment: Deployment }> {
-        const release = await request<Release>("POST", a.base + "/releases", 201, a.token, { platform: "android", runtimeFingerprint: a.runtime.fingerprint, sourceCommit: "e2e", buildId });
+      async function publish(bytes: Buffer, buildId: string, buildDirectory?: string): Promise<{ release: Release; deployment: Deployment }> {
+        const releaseDir = join(root, "release-" + buildId);
         const digest = hashBytes(bytes);
-        const path = a.base + "/releases/" + release.releaseId;
-        await request("PUT", path + "/artifacts/" + digest.sha256, 201, a.token, bytes, {
-          "content-type": "application/octet-stream", "x-ota-artifact-size": String(digest.size), "x-ota-artifact-kind": "bundle",
-          "x-ota-artifact-content-type": "application/vnd.hermes.bytecode",
-        });
-        const signedManifest = await request<Record<string,unknown>>("POST", path + "/validate", 200, a.token, {});
+        const artifactPath = join(releaseDir, "sha256", digest.sha256.slice(0, 2), digest.sha256);
+        if (buildDirectory) {
+          await runCli(a.token, ["release", "prepare", buildDirectory, releaseDir]);
+          expect(hashBytes(await readFile(artifactPath))).toEqual(digest);
+        } else {
+          await mkdir(dirname(artifactPath), { recursive: true });
+          await writeFile(artifactPath, bytes);
+        }
+        const release = await runCli<Release>(a.token, ["release", "create", a.app.id, a.runtimePath, "e2e", buildId]);
+        await runCli(a.token, ["release", "upload", a.app.id, release.releaseId, artifactPath, "bundle", "application/vnd.hermes.bytecode"]);
+        await runCli(a.token, ["release", "finalize", a.app.id, release.releaseId, releaseDir]);
+        await runCli(a.token, ["release", "validate", releaseDir]);
+        const signedManifest = JSON.parse(await readFile(join(releaseDir, "manifest.json"), "utf8"));
         const { signature, ...manifest } = signedManifest;
         expect(verifyPayload(manifest, signature, new Map([[releaseKeyId, releaseKey.publicKey]]))).toBe(true);
-        const deployment = await request<Deployment>("POST", a.base + "/channels/" + a.channel.id + "/publish", 201, a.token, {
-          releaseId: release.releaseId, rolloutPercentage: 100, distributionProfile: "internal", changeClass: "bug-fix",
-        });
+        const deployment = await runCli<Deployment>(a.token, ["channels", "publish", a.app.id, a.channel.id, release.releaseId, "100", "internal", "bug-fix"]);
         return { release, deployment };
       }
 
@@ -197,9 +244,15 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
         },
       };
       local = LocalOtaClient.open(options);
-      // Reference bytes exercise the full transport/crypto lifecycle, not Hermes execution.
-      const firstBytes = Buffer.from("reference OTA release version 1");
-      const first = await publish(firstBytes, "build-1");
+      // The default CI fixture exercises distinct bytes; an installed NitroUI
+      // project additionally compiles and packages real HBC through the CLI.
+      const firstBytes = nitroProject ? await readFile(join(a.nativeDir, "main.hbc")) : Buffer.from("reference OTA release version 1");
+      const first = await publish(firstBytes, "build-1", nitroProject ? a.nativeDir : undefined);
+      const paused = await runCli<Deployment>(a.token, ["rollout", "set", a.app.id, a.channel.id, "100", "true"]);
+      expect(paused.rolloutPaused).toBe(true);
+      expect((await check(a)).status).toBe("no-update");
+      const resumed = await runCli<Deployment>(a.token, ["rollout", "set", a.app.id, a.channel.id, "100", "false"]);
+      expect(resumed.sequence).toBeGreaterThan(paused.sequence);
       const firstCheck = await check(a);
       expect(firstCheck.status).toBe("update");
       expect((await check(b)).status).toBe("no-update");
@@ -221,8 +274,13 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
       expect(retry.duplicates).toBe(firstEvents.length);
       local.acknowledgeEvents(firstEvents.map((event) => event.eventId));
 
-      const secondBytes = Buffer.from("reference OTA release version 2");
-      const second = await publish(secondBytes, "build-2");
+      const otaDir = join(root, "ota-build");
+      if (nitroProject) {
+        await runCli(a.token, ["build", nitroProject, a.runtimePath, otaDir], "bun");
+      }
+      const secondBytes = nitroProject ? await readFile(join(otaDir, "main.hbc")) : Buffer.from("reference OTA release version 2");
+      const second = await publish(secondBytes, "build-2", nitroProject ? otaDir : undefined);
+      expect(second.release.releaseId).not.toBe(first.release.releaseId);
       const secondCheck = await check(a, first.release.releaseId);
       await local.verifyAndStageRelease(secondCheck);
       local.activateOnNextLaunch(second.release.releaseId);
@@ -235,7 +293,7 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
 
       const metrics = await request<{counts:Record<string,number>}>("GET", a.base + "/channels/" + a.channel.id + "/metrics", 200, a.token);
       expect(metrics.counts.startup_confirmed).toBeGreaterThanOrEqual(1);
-      const rollback = await request<Deployment>("POST", a.base + "/channels/" + a.channel.id + "/rollback", 201, a.token, { releaseId: first.release.releaseId });
+      const rollback = await runCli<Deployment>(a.token, ["rollback", a.app.id, a.channel.id, first.release.releaseId]);
       expect(rollback.sequence).toBeGreaterThan(second.deployment.sequence);
       const rollbackCheck = await check(a, second.release.releaseId);
       await local.verifyAndStageRelease(rollbackCheck);
@@ -264,23 +322,18 @@ integration("OTA vertical slice over HTTP and PostgreSQL", () => {
       local = LocalOtaClient.open(options);
       expect(local.beginBoot().bundle.releaseId).toBe(first.release.releaseId);
       expect(local.highestAcceptedSequence).toBe(rollback.sequence);
-      // CLI executable is checked independently by its suite, and against this
-      // running service when the workspace build has been produced.
-      const cli = fileURLToPath(new URL("../../../packages/cli/dist/bin/ota.js", import.meta.url));
-      const processResult = Bun.spawn(["node", cli, "apps", "list", "--json"], {
-        env: { ...process.env, OTA_API_URL: origin, OTA_TOKEN: a.token }, stdout: "pipe", stderr: "pipe", cwd: root,
-      });
-      const output = await new Response(processResult.stdout).text();
-      const stderr = await new Response(processResult.stderr).text();
-      if (await processResult.exited !== 0) throw new Error("Built CLI failed: " + stderr);
-      expect(output).toContain(a.app.id);
-      expect(output).not.toContain(b.app.id);
-      expect(output).not.toContain(a.token);
+      const apps = await runCli<unknown>(a.token, ["apps", "list"]);
+      expect(JSON.stringify(apps)).toContain(a.app.id);
+      expect(JSON.stringify(apps)).not.toContain(b.app.id);
+      const releases = await runCli<{items:Release[]}>(a.token, ["release", "list", a.app.id]);
+      expect(releases.items.map(item => item.releaseId)).toContain(first.release.releaseId);
+      await runCli(a.token, ["channels", "deployments", a.app.id, a.channel.id]);
+      await runCli(a.token, ["channels", "metrics", a.app.id, a.channel.id]);
     } finally {
       local?.close();
       await server.close();
       await Promise.all([adminPool.end(), clientPool.end(), attestationPool.end(), migrator.end(), tokenAdmin.end()]);
       await rm(root, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 240_000);
 });
