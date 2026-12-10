@@ -4,13 +4,19 @@
   "description": "Runtime adapter contract and safe OTA boot lifecycle state machine",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./local": "./src/local.ts"
   },
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
+  "dependencies": {
+    "@ota/protocol": "workspace:*",
+    "@ota/security": "workspace:*"
+  },
   "devDependencies": {
+    "@types/node": "^22.19.0",
     "typescript": "^5.9.3"
   }
 }
