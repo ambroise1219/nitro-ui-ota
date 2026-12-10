@@ -1,6 +1,6 @@
 # Control Plane
 
-The first Control Plane slice provides tenant-scoped project/application administration, runtime registration, health/readiness checks and the public v1 update-check endpoint.
+The Control Plane provides tenant-scoped administration, signed runtime registration, release validation, rollout, rollback, attested update delivery and adoption events. See [release lifecycle](RELEASE-LIFECYCLE.md) and [operations](../../docs/operations/vertical-ota.md).
 
 ## Database roles
 
@@ -58,7 +58,7 @@ Start the API with `bun run --filter @ota/control-plane dev`. The service listen
 
 Creating an application provisions `development`, `staging` and `production` environments and a matching channel for every selected platform. Runtime profiles are immutable and require an exact SHA-256 fingerprint.
 
-Update-check verifies native client attestation before looking up the public application ID. Clients first call `POST /api/v1/client/attestation-challenge`, then submit a versioned Apple App Attest or Google Play Integrity proof bound to the one-time nonce and the complete normalized update request. The injected verifier must validate provider signatures, package/bundle identity, platform, signing certificate or Team ID, request hash and provider replay/counter rules. The server compares those verified claims with the immutable platform identity configuration before serving any release data. The production route fails closed with `503` until a real verifier is injected. An explicit local-only bypass is available only when `OTA_ALLOW_UNATTESTED_LOCAL=true`, `NODE_ENV` is not production, the request uses the `development` environment and the peer IP is loopback.
+Update-check verifies native client attestation before looking up the public application ID. Clients first call `POST /api/v1/client/attestation-challenge`, then submit a versioned Apple App Attest or Google Play Integrity proof bound to the one-time nonce and the complete normalized update request. The injected verifier must validate provider signatures, package/bundle identity, platform, signing certificate or Team ID, request hash and provider replay/counter rules. The server compares those verified claims with the immutable platform identity configuration before serving any release data. The process wires the real Apple verifier and the optional Google ADC decoder. Missing provider configuration fails closed. An explicit local-only bypass is available only when `OTA_ALLOW_UNATTESTED_LOCAL=true`, `NODE_ENV` is not production, the request uses the `development` environment and the peer IP is loopback.
 
 Update-check returns `no-update` when attestation passes and no eligible active deployment exists. If a deployment exists, both a real Ed25519 signer and artifact storage implementation must be injected. The interfaces require RFC 8785 canonicalization, detached Ed25519 signatures and HTTPS download URLs expiring within five minutes and no later than the deployment expiry. HTTP download URLs are accepted only for loopback hosts in non-production mode. If either integration is absent or returns invalid data, the API fails closed with `503`; it never fabricates signatures or download URLs.
 

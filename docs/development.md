@@ -87,8 +87,8 @@ Run the workspace checks from the repository root:
 ```sh
 bun run --filter '*' --if-present lint
 bun run --filter '*' --if-present typecheck
-bun test --pass-with-no-tests
 bun run --filter '*' --if-present build
+bun test --pass-with-no-tests
 ```
 
 Workspace lint, typecheck, and build scripts run when a package provides them. The test command uses Bun's test runner and succeeds on the initial repository skeleton when no tests exist; once tests are added, failures remain fatal. Integration tests use `TEST_DATABASE_URL` (admin), `TEST_CLIENT_DATABASE_URL`, `TEST_ATTESTATION_DATABASE_URL`, `TEST_MIGRATOR_DATABASE_URL` and `TEST_TOKEN_ADMIN_DATABASE_URL`, pointing exclusively to a disposable test database. CI provisions these roles and sets all five URLs. The root manifest currently has a minimal script set; these explicit workspace commands also work before every package has declared all four scripts.
@@ -114,4 +114,4 @@ Workspace lint, typecheck, and build scripts run when a package provides them. T
 
 The local object store uses the pinned `rustfs/rustfs:1.0.5` image. PostgreSQL is pinned to `postgres:17.12-alpine3.25`. The RustFS service settings and readiness check follow the [upstream Docker quick start](https://github.com/rustfs/rustfs#2-docker-quick-start-option-2) and [upstream Compose example](https://github.com/rustfs/rustfs/blob/main/docker-compose-simple.yml). Update image versions deliberately and validate the Compose health checks when changing them.
 
-There is no Control Plane application package in this baseline, so an application Dockerfile would require guessing its future build layout. Add a Control Plane Dockerfile with that package once its entry point and build output are established.
+The Control Plane now builds to apps/control-plane/dist/index.js. See [operations and repeatable PostgreSQL acceptance](operations/vertical-ota.md). Production container packaging remains outside this slice.

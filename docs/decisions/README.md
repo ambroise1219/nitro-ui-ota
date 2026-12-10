@@ -45,3 +45,15 @@ Statut : proposé.
 Chaque deployment déclare un profil de distribution et une classe de changement. Les builds App Store iOS bloquent les changements qui introduisent ou modifient des fonctionnalités selon la règle 2.5.2; les changements natifs passent par une release store. Android n'accepte que du code interprété dans le cadre de l'exception Play, sans téléchargement de DEX/JAR/SO/APK.
 
 Motif : le moteur ne doit pas être un moyen de contourner la revue Apple ou Google.
+
+## ADR-007 — Reçus de distribution et preuve de santé limitée
+
+Statut : implémenté dans le vertical slice local.
+
+Chaque livraison éligible produit un reçu immuable dans la transaction tenant. Les événements attestés sont liés à ce reçu; l'administrateur ne peut pas insérer des événements client. Le rollback exige un signal de démarrage confirmé pour un déploiement antérieur du même runtime, sans échec ultérieur pour l'installation témoin. La confirmation reste déclarative, pas une preuve physique de santé.
+
+## ADR-008 — Générations immuables et activation transactionnelle
+
+Statut : implémenté localement, validation appareil en attente.
+
+Le build publie une génération complète via un changement atomique de lien, conserve les anciennes générations épinglées, et utilise des descripteurs de fichier contrôlés pendant le calcul des empreintes. Le client de référence persiste activation et séquence avec SQLite; les hooks natifs ont un journal propre et un fallback embarqué. Les répertoires parents et les outils doivent être contrôlés par l'opérateur : la protection portable ne constitue pas un snapshot atomique hostile. Voir le guide d'exploitation et les README des packages pour les limites.
