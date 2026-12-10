@@ -1,5 +1,8 @@
 import { hashBytes, canonicalizeJson, signPayload, type PrivateSigningKey } from "@ota/security";
 import type { DetachedSignature, Platform } from "@ota/protocol";
+import { runtimeFingerprintPayload, validateRuntimeDescriptor } from "@ota/nitroui-adapter";
+import type { ArtifactStore } from "@ota/storage";
+import type { SignedArtifactDownloads } from "./artifact-downloads.js";
 
 export interface SigningKeyProvider {
   getActiveKeyId(): Promise<string>;
@@ -36,7 +39,8 @@ export class Ed25519ReleaseSigner implements ReleaseSigner {
 
 /** Compute the protocol runtime fingerprint after the caller has verified descriptor provenance. */
 export function computeRuntimeDescriptorFingerprint(descriptor: Readonly<Record<string, unknown>>): `sha256:${string}` {
-  const digest = hashBytes(canonicalizeJson(descriptor));
+  const runtime = validateRuntimeDescriptor(descriptor);
+  const digest = hashBytes(canonicalizeJson(runtimeFingerprintPayload(runtime)));
   return `sha256:${digest.sha256}`;
 }
 
@@ -58,5 +62,7 @@ export interface RuntimeDescriptorVerifier {
 export interface UpdateDeliveryDependencies {
   signer?: ReleaseSigner;
   artifactStorage?: ArtifactStorage;
+  artifactStore?: ArtifactStore;
+  artifactDownloads?: SignedArtifactDownloads;
   runtimeDescriptorVerifier?: RuntimeDescriptorVerifier;
 }
