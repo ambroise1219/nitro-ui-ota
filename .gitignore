@@ -1,0 +1,13 @@
+node_modules/
+.bun/
+.env
+.env.*
+!.env.example
+dist/
+build/
+coverage/
+.turbo/
+.DS_Store
+.worktrees/
+.cache/
+*.log
