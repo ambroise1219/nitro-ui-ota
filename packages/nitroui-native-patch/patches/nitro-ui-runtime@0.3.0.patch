@@ -1,16 +1,39 @@
 diff --git a/Sources/NitroUIRuntime/NitroBundlePathResolver.swift b/Sources/NitroUIRuntime/NitroBundlePathResolver.swift
 new file mode 100644
-index 0000000..12d18f0
+index 0000000..24cb3b0
 --- /dev/null
 +++ b/Sources/NitroUIRuntime/NitroBundlePathResolver.swift
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,42 @@
 +import Foundation
 +
 +enum NitroBundlePathResolver {
++  static func appPrivateOTADirectory(in appSupportDirectory: URL) throws -> URL {
++    try FileManager.default.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
++    var directory = appSupportDirectory.standardizedFileURL.resolvingSymlinksInPath()
++    for component in ["NitroUI", "OTA"] {
++      directory.appendPathComponent(component, isDirectory: true)
++      if !FileManager.default.fileExists(atPath: directory.path) {
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++      }
++      let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
++      guard attributes[.type] as? FileAttributeType == .typeDirectory else {
++        throw CocoaError(.fileReadInvalidFileName)
++      }
++    }
++    return directory
++  }
++
 +  static func resolveAllowedOTAFile(_ candidate: URL, in otaDirectory: URL, appPrivateDirectory: URL) -> URL? {
 +    guard candidate.isFileURL, otaDirectory.isFileURL, appPrivateDirectory.isFileURL else { return nil }
 +    let appRoot = appPrivateDirectory.standardizedFileURL.resolvingSymlinksInPath().path
 +    let otaRoot = otaDirectory.standardizedFileURL.resolvingSymlinksInPath().path
++    let lexicalPrivate = appPrivateDirectory.standardizedFileURL.path
++    let lexicalOTA = otaDirectory.standardizedFileURL.path
++    let prefix = lexicalPrivate.hasSuffix("/") ? lexicalPrivate : lexicalPrivate + "/"
++    guard lexicalOTA.hasPrefix(prefix) else { return nil }
++    let expectedOTA = URL(fileURLWithPath: appRoot, isDirectory: true)
++      .appendingPathComponent(String(lexicalOTA.dropFirst(prefix.count)), isDirectory: true).path
++    guard otaRoot == expectedOTA else { return nil }
 +    let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
 +    guard isDescendant(otaRoot, of: appRoot), isDescendant(resolved.path, of: otaRoot),
 +          let attributes = try? FileManager.default.attributesOfItem(atPath: resolved.path),
@@ -25,10 +48,10 @@ index 0000000..12d18f0
 +}
 diff --git a/Sources/NitroUIRuntime/NitroBundleResolver.swift b/Sources/NitroUIRuntime/NitroBundleResolver.swift
 new file mode 100644
-index 0000000..30e4571
+index 0000000..9e6f48b
 --- /dev/null
 +++ b/Sources/NitroUIRuntime/NitroBundleResolver.swift
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,13 @@
 +public import Foundation
 +
 +/// Supplies an optional production OTA bundle and confirms its first successful root mount.
@@ -36,9 +59,433 @@ index 0000000..30e4571
 +public protocol NitroBundleResolver: AnyObject {
 +  func resolveBundleURL(in otaDirectory: URL) throws -> URL?
 +  func didMountFirstRoot(bundleURL: URL)
++  func didRejectBundle(bundleURL: URL)
++}
++
++public extension NitroBundleResolver {
++  func didRejectBundle(bundleURL: URL) {}
++}
+diff --git a/Sources/NitroUIRuntime/NitroOTABootResolver.swift b/Sources/NitroUIRuntime/NitroOTABootResolver.swift
+new file mode 100644
+index 0000000..56dde77
+--- /dev/null
++++ b/Sources/NitroUIRuntime/NitroOTABootResolver.swift
+@@ -0,0 +1,39 @@
++public import Foundation
++
++/// Retain this resolver/store for the lifetime of the app process.
++@MainActor
++public final class NitroOTABootResolver: NitroBundleResolver {
++  public let store: NitroOTABootStore
++  private var boot: NitroOTABootSelection?
++
++  public init(store: NitroOTABootStore) { self.store = store }
++
++  public func resolveBundleURL(in otaDirectory: URL) throws -> URL? {
++    guard otaDirectory.standardizedFileURL.path == store.root.path else {
++      throw NitroOTABootError.invalidPath
++    }
++    boot = try store.beginBoot()
++    return boot?.bundleURL
++  }
++
++  public func didMountFirstRoot(bundleURL: URL) {
++    guard let boot else { return }
++    if bundleURL.standardizedFileURL.path != boot.bundleURL.path {
++      didRejectBundle(bundleURL: boot.bundleURL)
++      return
++    }
++    do {
++      try store.markReady(boot, actualBundleURL: bundleURL)
++      self.boot = try store.beginBoot()
++    } catch {
++      NSLog("NitroUI OTA health confirmation could not be persisted")
++    }
++  }
++
++  public func didRejectBundle(bundleURL: URL) {
++    guard let boot else { return }
++    self.boot = nil
++    do { try store.rejectBoot(boot) }
++    catch { NSLog("NitroUI OTA rejection could not be persisted") }
++  }
++}
+diff --git a/Sources/NitroUIRuntime/NitroOTABootStore.swift b/Sources/NitroUIRuntime/NitroOTABootStore.swift
+new file mode 100644
+index 0000000..adada44
+--- /dev/null
++++ b/Sources/NitroUIRuntime/NitroOTABootStore.swift
+@@ -0,0 +1,368 @@
++public import Foundation
++import CryptoKit
++import Darwin
++
++/// Metadata from the trusted native manifest verifier, not from untrusted JS.
++public struct NitroOTARelease: Codable, Equatable, Sendable {
++  public let releaseId: String
++  public let runtimeFingerprint: String
++  public let sha256: String
++  public let size: Int64
++
++  public init(releaseId: String, runtimeFingerprint: String, sha256: String, size: Int64) {
++    self.releaseId = releaseId
++    self.runtimeFingerprint = runtimeFingerprint
++    self.sha256 = sha256
++    self.size = size
++  }
++}
++
++public struct NitroOTABootSelection: Equatable, Sendable {
++  public let release: NitroOTARelease
++  public let bundleURL: URL
++  public let attemptId: String?
++}
++
++public enum NitroOTABootError: Error {
++  case invalidMetadata, invalidPath, invalidArtifact, invalidState, invalidTransition, io
++}
++
++/// One instance per app process. All state transitions are serialized across
++/// threads and committed with file sync, atomic rename and directory sync.
++public final class NitroOTABootStore: @unchecked Sendable {
++  private struct Pending: Codable {
++    var release: NitroOTARelease
++    var phase: String
++    var attemptId: String?
++  }
++  private struct State: Codable {
++    var version = 1
++    var runtimeFingerprint: String
++    var active: NitroOTARelease?
++    var previous: NitroOTARelease?
++    var pending: Pending?
++    var rejected: [String] = []
++  }
++
++  public let root: URL
++  public let runtimeFingerprint: String
++  private let mutex = NSLock()
++  private var didBegin = false
++  private var selected: NitroOTABootSelection?
++  private var bootLease: Int32 = -1
++  private var journal: URL { root.appendingPathComponent("boot-state-v1.json") }
++
++  /// Pass the host's app-private OTA directory. The caller must own this
++  /// directory and publish verified artifacts atomically without in-place writes.
++  public init(root: URL, runtimeFingerprint: String) throws {
++    guard root.isFileURL, Self.isDigest(runtimeFingerprint) else { throw NitroOTABootError.invalidMetadata }
++    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
++    self.root = root.standardizedFileURL.resolvingSymlinksInPath()
++    self.runtimeFingerprint = runtimeFingerprint
++  }
++
++  /// Production entry point; construct the fixed app-private root without
++  /// following symlinks in the NitroUI/OTA components.
++  public static func openAppPrivate(runtimeFingerprint: String) throws -> NitroOTABootStore {
++    guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
++      throw NitroOTABootError.invalidPath
++    }
++    let root = try NitroBundlePathResolver.appPrivateOTADirectory(in: support)
++    return try NitroOTABootStore(root: root, runtimeFingerprint: runtimeFingerprint)
++  }
++
++  deinit { if bootLease >= 0 { close(bootLease) } }
++
++  public func bundleURL(for release: NitroOTARelease) throws -> URL {
++    try validate(release)
++    return root.appendingPathComponent("releases", isDirectory: true)
++      .appendingPathComponent(String(release.sha256.dropFirst(7)), isDirectory: true)
++      .appendingPathComponent("main.hbc")
++  }
++
++  /// Caller must verify the signed manifest/authorization before invoking this.
++  /// This store independently checks the runtime, size, SHA-256 and local path.
++  public func stageVerifiedRelease(_ release: NitroOTARelease) throws {
++    try locked {
++      try verifyArtifact(release)
++      try transaction { state in
++        guard state.pending == nil, state.active?.releaseId != release.releaseId,
++              !state.rejected.contains(release.releaseId), state.rejected.count < 256 else {
++          throw NitroOTABootError.invalidTransition
++        }
++        if state.previous?.releaseId == release.releaseId {
++          throw NitroOTABootError.invalidTransition
++        }
++        state.pending = Pending(release: release, phase: "staged", attemptId: nil)
++      }
++    }
++  }
++
++  public func activateOnNextLaunch(releaseId: String) throws {
++    try locked {
++      try transaction { state in
++        guard var pending = state.pending, pending.release.releaseId == releaseId, pending.phase == "staged" else {
++          throw NitroOTABootError.invalidTransition
++        }
++        try verifyArtifact(pending.release)
++        pending.phase = "scheduled"
++        state.pending = pending
++      }
++    }
++  }
++
++  /// Called before evaluating Hermes, once per process. Reloads reuse the
++  /// selection and never consume another scheduled attempt.
++  public func beginBoot() throws -> NitroOTABootSelection? {
++    try locked {
++      if didBegin {
++        if let boot = selected {
++          // A separate native client may have rolled back while this process
++          // was alive. Never re-evaluate a selection revoked in the journal.
++          let stillSelected = try transaction { state in
++            if let attempt = boot.attemptId {
++              return state.pending?.phase == "started" &&
++                state.pending?.attemptId == attempt && state.pending?.release == boot.release
++            }
++            return state.active == boot.release
++          }
++          if !stillSelected {
++            selected = nil
++          } else if (try? verifyArtifact(boot.release)) == nil {
++            selected = nil
++            try rejectSelection(boot)
++          }
++        }
++        return selected
++      }
++      // Do not retry an uncertain transaction in the same process. An
++      // independent live process must not consume or roll back our attempt.
++      didBegin = true
++      bootLease = try acquireBootLease()
++      let result: NitroOTABootSelection? = try transaction { state in
++        if let pending = state.pending, pending.phase == "started" {
++          reject(pending.release, in: &state)
++          state.pending = nil
++        }
++        if var pending = state.pending, pending.phase == "scheduled" {
++          if (try? verifyArtifact(pending.release)) != nil {
++            let attempt = UUID().uuidString.lowercased()
++            pending.phase = "started"
++            pending.attemptId = attempt
++            state.pending = pending
++            return try selection(pending.release, attempt: attempt)
++          }
++          reject(pending.release, in: &state)
++          state.pending = nil
++        }
++        if let active = state.active, (try? verifyArtifact(active)) == nil {
++          reject(active, in: &state)
++          state.active = state.previous
++          state.previous = nil
++        }
++        if let active = state.active {
++          if (try? verifyArtifact(active)) != nil { return try selection(active, attempt: nil) }
++          reject(active, in: &state)
++          state.active = nil
++        }
++        return nil
++      }
++      selected = result
++      return result
++    }
++  }
++
++  /// Only the native host can confirm, using the exact selection returned by
++  /// beginBoot and the bundle it actually evaluated. Replays/stale IDs fail.
++  public func markReady(_ boot: NitroOTABootSelection, actualBundleURL: URL) throws {
++    try locked {
++      guard didBegin, selected == boot, actualBundleURL.standardizedFileURL == boot.bundleURL else {
++        throw NitroOTABootError.invalidTransition
++      }
++      guard let attempt = boot.attemptId else { return }
++      try transaction { state in
++        guard let pending = state.pending, pending.phase == "started",
++              pending.attemptId == attempt, pending.release == boot.release else {
++          throw NitroOTABootError.invalidTransition
++        }
++        try verifyArtifact(boot.release)
++        state.previous = state.active
++        state.active = pending.release
++        state.pending = nil
++      }
++      selected = try selection(boot.release, attempt: nil)
++    }
++  }
++
++  /// Persist rejection before starting the embedded fallback. A rejected
++  /// candidate never becomes active. A failed active release is demoted.
++  public func rejectBoot(_ boot: NitroOTABootSelection) throws {
++    try locked {
++      guard didBegin, selected == boot else { throw NitroOTABootError.invalidTransition }
++      selected = nil
++      try rejectSelection(boot)
++    }
++  }
++
++  private func rejectSelection(_ boot: NitroOTABootSelection) throws {
++    try transaction { state in
++      if let attempt = boot.attemptId {
++        guard let pending = state.pending, pending.phase == "started",
++              pending.attemptId == attempt, pending.release == boot.release else {
++          throw NitroOTABootError.invalidTransition
++        }
++        reject(pending.release, in: &state)
++        state.pending = nil
++      } else {
++        guard state.active == boot.release else { throw NitroOTABootError.invalidTransition }
++        reject(boot.release, in: &state)
++        state.active = state.previous
++        state.previous = nil
++      }
++    }
++  }
++
++  /// Explicit rollback for the next launch; the running runtime is not replaced
++  /// by this operation. Any subsequent reload in this process uses embedded.
++  public func rollbackToPrevious() throws {
++    try locked {
++      try transaction { state in
++        if let pending = state.pending {
++          reject(pending.release, in: &state)
++          state.pending = nil
++        } else if let active = state.active {
++          reject(active, in: &state)
++          state.active = state.previous
++          state.previous = nil
++        }
++      }
++      if didBegin { selected = nil }
++    }
++  }
++
++  private func reject(_ release: NitroOTARelease, in state: inout State) {
++    if !state.rejected.contains(release.releaseId) { state.rejected.append(release.releaseId) }
++  }
++
++  private func selection(_ release: NitroOTARelease, attempt: String?) throws -> NitroOTABootSelection {
++    NitroOTABootSelection(release: release, bundleURL: try bundleURL(for: release), attemptId: attempt)
++  }
++
++  private func locked<T>(_ body: () throws -> T) rethrows -> T {
++    mutex.lock()
++    defer { mutex.unlock() }
++    return try body()
++  }
++
++  private static func isDigest(_ value: String) -> Bool {
++    value.utf8.count == 71 && value.hasPrefix("sha256:") &&
++      value.dropFirst(7).utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
++  }
++
++  private static func isReleaseId(_ value: String) -> Bool {
++    (1...128).contains(value.utf8.count) &&
++      value.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) ||
++        (97...122).contains($0) || [45, 46, 58, 95].contains($0) }
++  }
++
++  private func validate(_ release: NitroOTARelease) throws {
++    guard release.runtimeFingerprint == runtimeFingerprint, Self.isDigest(release.sha256),
++          release.size > 0, release.size <= 9_007_199_254_740_991,
++          Self.isReleaseId(release.releaseId) else {
++      throw NitroOTABootError.invalidMetadata
++    }
++  }
++
++  private func verifyArtifact(_ release: NitroOTARelease) throws {
++    let url = try bundleURL(for: release)
++    guard url.resolvingSymlinksInPath().path == url.path else { throw NitroOTABootError.invalidPath }
++    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
++    guard fd >= 0 else { throw NitroOTABootError.invalidArtifact }
++    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
++    defer { try? file.close() }
++    var info = stat()
++    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
++          info.st_size == release.size else { throw NitroOTABootError.invalidArtifact }
++    var digest = SHA256()
++    var count: Int64 = 0
++    while let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty {
++      count += Int64(data.count)
++      guard count <= release.size else { throw NitroOTABootError.invalidArtifact }
++      digest.update(data: data)
++    }
++    let hash = "sha256:" + digest.finalize().map { String(format: "%02x", $0) }.joined()
++    guard count == release.size, hash == release.sha256 else { throw NitroOTABootError.invalidArtifact }
++  }
++
++  private func acquireBootLease() throws -> Int32 {
++    let fd = open(root.appendingPathComponent("boot-owner.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
++    guard fd >= 0 else { throw NitroOTABootError.io }
++    var info = stat()
++    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
++      close(fd)
++      throw NitroOTABootError.io
++    }
++    return fd
++  }
++
++  private func transaction<T>(_ body: (inout State) throws -> T) throws -> T {
++    let fd = open(root.appendingPathComponent("boot-state.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
++    guard fd >= 0 else { throw NitroOTABootError.io }
++    defer { close(fd) }
++    var info = stat()
++    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, flock(fd, LOCK_EX) == 0 else {
++      throw NitroOTABootError.io
++    }
++    defer { flock(fd, LOCK_UN) }
++    var state = try load()
++    let result = try body(&state)
++    try persist(state)
++    return result
++  }
++
++  private func load() throws -> State {
++    let fd = open(journal.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
++    if fd < 0 {
++      if errno == ENOENT { return State(runtimeFingerprint: runtimeFingerprint) }
++      throw NitroOTABootError.io
++    }
++    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
++    defer { try? file.close() }
++    var info = stat()
++    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
++          info.st_size > 0, info.st_size <= 65536, let data = try file.read(upToCount: 65537),
++          data.count == info.st_size else { throw NitroOTABootError.invalidState }
++    let state = try JSONDecoder().decode(State.self, from: data)
++    guard state.version == 1, Self.isDigest(state.runtimeFingerprint) else { throw NitroOTABootError.invalidState }
++    if state.runtimeFingerprint != runtimeFingerprint { return State(runtimeFingerprint: runtimeFingerprint) }
++    guard state.rejected.count <= 258, Set(state.rejected).count == state.rejected.count,
++          state.rejected.allSatisfy(Self.isReleaseId) else { throw NitroOTABootError.invalidState }
++    for release in [state.active, state.previous, state.pending?.release].compactMap({ $0 }) { try validate(release) }
++    let ids = [state.active, state.previous, state.pending?.release].compactMap({ $0?.releaseId })
++    guard Set(ids).count == ids.count else { throw NitroOTABootError.invalidState }
++    guard [state.active, state.previous, state.pending?.release].compactMap({ $0 }).allSatisfy({
++      !state.rejected.contains($0.releaseId)
++    }) else { throw NitroOTABootError.invalidState }
++    if let pending = state.pending {
++      guard ["staged", "scheduled", "started"].contains(pending.phase),
++            (pending.phase == "started") == (pending.attemptId != nil),
++            pending.attemptId.map({ UUID(uuidString: $0) != nil }) ?? true else { throw NitroOTABootError.invalidState }
++    }
++    return state
++  }
++
++  private func persist(_ state: State) throws {
++    let data = try JSONEncoder().encode(state)
++    let temp = root.appendingPathComponent(".boot-state-" + UUID().uuidString)
++    let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
++    guard fd >= 0 else { throw NitroOTABootError.io }
++    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
++    defer { try? file.close(); unlink(temp.path) }
++    try file.write(contentsOf: data)
++    guard fsync(fd) == 0, rename(temp.path, journal.path) == 0 else { throw NitroOTABootError.io }
++    let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
++    guard directory >= 0 else { throw NitroOTABootError.io }
++    defer { close(directory) }
++    guard fsync(directory) == 0 else { throw NitroOTABootError.io }
++  }
 +}
 diff --git a/Sources/NitroUIRuntime/NitroUIAppDelegate.swift b/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
-index 93dd014..f22e27a 100644
+index 93dd014..68cd2dc 100644
 --- a/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
 +++ b/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
 @@ -4,7 +4,10 @@ public import UIKit
@@ -52,26 +499,31 @@ index 93dd014..f22e27a 100644
  
    open func application(
      _ application: UIApplication,
-@@ -62,11 +65,47 @@ open class NitroUIAppDelegate: UIResponder, UIApplicationDelegate, @MainActor Ru
+@@ -62,11 +65,63 @@ open class NitroUIAppDelegate: UIResponder, UIApplicationDelegate, @MainActor Ru
      #else
      let file = "main.hbc"
      #endif
 -    let url = Bundle.main.bundleURL.appendingPathComponent(file)
 +    let embeddedURL = Bundle.main.bundleURL.appendingPathComponent(file)
++    #if DEBUG
++    let url = embeddedURL
++    #else
 +    let url = resolveBundleURL(fallback: embeddedURL)
++    #endif
 +    didConfirmActiveBundle = false
-+    activeBundleURL = url
++    activeBundleURL = nil
      do {
        _ = try runtime.runJavaScript(fromFileURL: url, sourceURL: url)
-     } catch {
--      fatalError("Could not start NitroUI: \(error)")
++      activeBundleURL = url
++    } catch {
 +      guard url != embeddedURL else {
 +        fatalError("Could not start NitroUI from the embedded bundle: \(error)")
 +      }
++      Self.bundleResolver?.didRejectBundle(bundleURL: url)
 +      runtime = JSRuntime()
-+      activeBundleURL = embeddedURL
 +      do {
 +        _ = try runtime.runJavaScript(fromFileURL: embeddedURL, sourceURL: embeddedURL)
++        activeBundleURL = embeddedURL
 +      } catch {
 +        fatalError("Could not start NitroUI from the OTA or embedded bundle: \(error)")
 +      }
@@ -82,47 +534,70 @@ index 93dd014..f22e27a 100644
 +    guard let resolver = Self.bundleResolver,
 +          let appSupportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
 +      return fallback
-     }
-+    let otaDirectory = appSupportDirectory.appendingPathComponent("NitroUI/OTA", isDirectory: true)
++    }
 +    do {
-+      try FileManager.default.createDirectory(at: otaDirectory, withIntermediateDirectories: true)
-+      guard let candidate = try resolver.resolveBundleURL(in: otaDirectory),
-+            let resolved = NitroBundlePathResolver.resolveAllowedOTAFile(candidate, in: otaDirectory, appPrivateDirectory: appSupportDirectory) else {
++      let otaDirectory = try NitroBundlePathResolver.appPrivateOTADirectory(in: appSupportDirectory)
++      let privateRoot = appSupportDirectory.standardizedFileURL.resolvingSymlinksInPath()
++      guard let candidate = try resolver.resolveBundleURL(in: otaDirectory) else { return fallback }
++      guard let resolved = NitroBundlePathResolver.resolveAllowedOTAFile(candidate, in: otaDirectory, appPrivateDirectory: privateRoot) else {
++        resolver.didRejectBundle(bundleURL: candidate)
 +        return fallback
 +      }
 +      return resolved
-+    } catch {
+     } catch {
+-      fatalError("Could not start NitroUI: \(error)")
 +      return fallback
-+    }
-+  }
+     }
+   }
 +
 +  func didMountFirstRoot() {
++    #if !DEBUG
 +    guard !didConfirmActiveBundle, let activeBundleURL else { return }
 +    didConfirmActiveBundle = true
 +    Self.bundleResolver?.didMountFirstRoot(bundleURL: activeBundleURL)
-   }
++    #endif
++  }
++
++  func didFailRootMount() {
++    #if !DEBUG
++    guard let activeBundleURL else { return }
++    Self.bundleResolver?.didRejectBundle(bundleURL: activeBundleURL)
++    #endif
++  }
  }
 diff --git a/Sources/NitroUIRuntime/NitroUISceneDelegate.swift b/Sources/NitroUIRuntime/NitroUISceneDelegate.swift
-index fa0ca59..ff83d75 100644
+index fa0ca59..7a9b84f 100644
 --- a/Sources/NitroUIRuntime/NitroUISceneDelegate.swift
 +++ b/Sources/NitroUIRuntime/NitroUISceneDelegate.swift
-@@ -33,6 +33,7 @@ open class NitroUISceneDelegate: UIResponder, UIWindowSceneDelegate {
+@@ -33,7 +33,9 @@ open class NitroUISceneDelegate: UIResponder, UIWindowSceneDelegate {
        let window = try RegisterRootCallback.onSceneCreated(scene)
        window.makeKeyAndVisible()
        self.window = window
 +      (UIApplication.shared.delegate as? NitroUIAppDelegate)?.didMountFirstRoot()
      } catch {
++      (UIApplication.shared.delegate as? NitroUIAppDelegate)?.didFailRootMount()
        fatalError("Could not mount NitroUI: \(error)")
      }
+   }
 diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt b/android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt
-index 33461cb..e6e0240 100644
+index 33461cb..1fdeb92 100644
 --- a/android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt
 +++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt
-@@ -13,11 +13,14 @@ import androidx.lifecycle.LifecycleEventObserver
+@@ -2,6 +2,7 @@ package com.margelo.nitroui.runtime
+ 
+ import android.content.ComponentCallbacks2
+ import android.os.Bundle
++import android.util.Log
+ import android.view.View
+ import androidx.activity.enableEdgeToEdge
+ import androidx.appcompat.app.AppCompatActivity
+@@ -13,11 +14,17 @@ import androidx.lifecycle.LifecycleEventObserver
  import androidx.lifecycle.ViewModelProvider
  import com.margelo.nitro.renderer.AndroidHost
  import com.margelo.nitro.renderer.HybridApplication
 +import java.io.File
++import java.nio.file.Files
++import java.nio.file.StandardCopyOption
  
  /** Hosts a JS application whose runtime survives Activity recreation. */
  open class NitroActivity : AppCompatActivity() {
@@ -130,41 +605,62 @@ index 33461cb..e6e0240 100644
    protected open val bundleAsset = "main.js"
 +  protected open fun resolveBundleFile(): File = filesDir.resolve(bundleAsset)
 +  protected open fun onBundleReady(bundleFile: File) {}
++  protected open fun onBundleRejected(bundleFile: File) {}
    private val reloadOnStart = LifecycleEventObserver { _, event ->
      if (event == Lifecycle.Event.ON_START) reload()
    }
-@@ -58,16 +61,41 @@ open class NitroActivity : AppCompatActivity() {
+@@ -58,16 +65,66 @@ open class NitroActivity : AppCompatActivity() {
  
    private fun startBundled() {
      session.close()
 -    val source = filesDir.resolve(bundleAsset)
 -    assets.open(bundleAsset).use { input ->
 -      source.outputStream().use { output -> input.copyTo(output) }
--    }
--    val runtime = JSRuntime(this)
 +    val embeddedBundle = copyEmbeddedBundleAsset()
-+    val source = runCatching { resolveBundleFile() }.getOrNull()
-+      ?.let { NitroBundlePathResolver.resolveAllowedBundle(it, filesDir.resolve("ota"), filesDir, embeddedBundle) }
-+      ?: embeddedBundle
++    val candidate = try { resolveBundleFile() } catch (error: Exception) {
++      Log.w("NitroUI", "OTA resolver failed; using embedded bundle")
++      null
+     }
+-    val runtime = JSRuntime(this)
++    val resolved = candidate?.let { NitroBundlePathResolver.resolveAllowedBundle(it, filesDir.resolve("ota"), filesDir, embeddedBundle) }
++    if (candidate != null && resolved == null) rejectBundle(candidate)
++    val source = resolved ?: embeddedBundle
 +    val selectedIsEmbedded = source == embeddedBundle
 +    var runtime = JSRuntime(this)
      session.runtime = runtime
 -    runtime.evaluateFile(source.absolutePath)
+-    val window = HybridApplication.createWindow()
+-    session.window = window
+-    window.makeKeyAndVisible()
 +    var activeBundle = source
 +    try {
 +      runtime.evaluateFile(source.absolutePath)
 +    } catch (error: Exception) {
 +      runtime.close()
 +      if (selectedIsEmbedded) throw error
++      rejectBundle(source)
 +      activeBundle = embeddedBundle
 +      runtime = JSRuntime(this)
 +      session.runtime = runtime
 +      runtime.evaluateFile(embeddedBundle.absolutePath)
 +    }
-     val window = HybridApplication.createWindow()
-     session.window = window
-     window.makeKeyAndVisible()
-+    runCatching { onBundleReady(activeBundle) }
++    try {
++      val window = HybridApplication.createWindow()
++      session.window = window
++      window.makeKeyAndVisible()
++    } catch (error: Exception) {
++      rejectBundle(activeBundle)
++      throw error
++    }
++    try { onBundleReady(activeBundle) } catch (error: Exception) {
++      Log.w("NitroUI", "OTA health confirmation could not be persisted")
++    }
++  }
++
++  private fun rejectBundle(bundleFile: File) {
++    try { onBundleRejected(bundleFile) } catch (error: Exception) {
++      Log.w("NitroUI", "OTA rejection could not be persisted")
++    }
 +  }
 +
 +  private fun copyEmbeddedBundleAsset(): File {
@@ -174,8 +670,15 @@ index 33461cb..e6e0240 100644
 +    }
 +    val canonical = source.canonicalFile
 +    canonical.parentFile?.mkdirs()
-+    assets.open(bundleAsset).use { input ->
-+      canonical.outputStream().use { output -> input.copyTo(output) }
++    check(NitroBundlePathResolver.isAppPrivatePath(source, filesDir))
++    val temporary = File.createTempFile(".embedded-", ".hbc", canonical.parentFile)
++    try {
++      assets.open(bundleAsset).use { input ->
++        temporary.outputStream().use { output -> input.copyTo(output) }
++      }
++      Files.move(temporary.toPath(), canonical.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
++    } finally {
++      temporary.delete()
 +    }
 +    return canonical
    }
@@ -183,10 +686,10 @@ index 33461cb..e6e0240 100644
    private fun reload() {
 diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroBundlePathResolver.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroBundlePathResolver.java
 new file mode 100644
-index 0000000..cd688a6
+index 0000000..664045a
 --- /dev/null
 +++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroBundlePathResolver.java
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,41 @@
 +package com.margelo.nitroui.runtime;
 +
 +import java.io.File;
@@ -197,8 +700,12 @@ index 0000000..cd688a6
 +
 +  static boolean isAppPrivatePath(File candidate, File appPrivateDirectory) {
 +    try {
-+      return isDescendant(candidate.getCanonicalPath(), appPrivateDirectory.getCanonicalPath());
-+    } catch (IOException exception) {
++      java.nio.file.Path lexicalRoot = appPrivateDirectory.toPath().toAbsolutePath().normalize();
++      java.nio.file.Path lexicalCandidate = candidate.toPath().toAbsolutePath().normalize();
++      if (!lexicalCandidate.startsWith(lexicalRoot) || lexicalCandidate.equals(lexicalRoot)) return false;
++      java.nio.file.Path expected = appPrivateDirectory.getCanonicalFile().toPath().resolve(lexicalRoot.relativize(lexicalCandidate));
++      return candidate.getCanonicalFile().toPath().equals(expected);
++    } catch (IOException | SecurityException exception) {
 +      return false;
 +    }
 +  }
@@ -212,8 +719,9 @@ index 0000000..cd688a6
 +      if (!isDescendant(embeddedPath, appRoot)) return null;
 +      if (candidatePath.equals(embeddedPath)) return new File(candidatePath);
 +      String otaRoot = otaDirectory.getCanonicalPath();
++      if (!new File(appRoot, "ota").getPath().equals(otaRoot)) return null;
 +      return isDescendant(otaRoot, appRoot) && isDescendant(candidatePath, otaRoot) ? new File(candidatePath) : null;
-+    } catch (IOException exception) {
++    } catch (IOException | SecurityException exception) {
 +      return null;
 +    }
 +  }
@@ -221,5 +729,439 @@ index 0000000..cd688a6
 +  private static boolean isDescendant(String path, String root) {
 +    String prefix = root.endsWith(File.separator) ? root : root + File.separator;
 +    return path.startsWith(prefix);
++  }
++}
+diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootResolver.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootResolver.java
+new file mode 100644
+index 0000000..61e16a5
+--- /dev/null
++++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootResolver.java
+@@ -0,0 +1,38 @@
++package com.margelo.nitroui.runtime;
++
++import java.io.File;
++import java.io.IOException;
++
++/** Retain the store for the app process; a new Activity can bind the same store. */
++public final class NitroOTABootResolver {
++  private final NitroOTABootStore store;
++  private NitroOTABootStore.Selection boot;
++
++  public NitroOTABootResolver(File filesDir, NitroOTABootStore store) throws IOException {
++    if (!store.getRoot().equals(new File(filesDir.getCanonicalFile(), "ota")))
++      throw new IOException("OTA journal is outside the expected app-private directory");
++    this.store = store;
++  }
++
++  public File resolveBundleFile() throws IOException {
++    boot = store.beginBoot();
++    return boot == null ? null : boot.bundleFile;
++  }
++
++  public void onBundleReady(File actualBundleFile) throws IOException {
++    if (boot == null) return;
++    if (!boot.bundleFile.equals(actualBundleFile)) {
++      onBundleRejected(actualBundleFile);
++      return;
++    }
++    store.markReady(boot, actualBundleFile);
++    boot = store.beginBoot();
++  }
++
++  public void onBundleRejected(File actualBundleFile) throws IOException {
++    if (boot == null) return;
++    NitroOTABootStore.Selection rejected = boot;
++    boot = null;
++    store.rejectBoot(rejected);
++  }
++}
+diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java
+new file mode 100644
+index 0000000..89fab39
+--- /dev/null
++++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java
+@@ -0,0 +1,384 @@
++package com.margelo.nitroui.runtime;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
++import java.nio.channels.FileLock;
++import java.nio.channels.OverlappingFileLockException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.LinkOption;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.LinkedHashSet;
++import java.util.Objects;
++import java.util.Set;
++import java.util.UUID;
++
++/** Native boot journal. Use one instance per app process. */
++public final class NitroOTABootStore {
++  private static final Object TRANSACTION_MUTEX = new Object();
++  private static final long MAX_SAFE_SIZE = 9007199254740991L;
++
++  /** Metadata from the trusted native manifest verifier, not untrusted JS. */
++  public static final class Release {
++    public final String releaseId, runtimeFingerprint, sha256;
++    public final long size;
++
++    public Release(String releaseId, String runtimeFingerprint, String sha256, long size) {
++      this.releaseId = releaseId;
++      this.runtimeFingerprint = runtimeFingerprint;
++      this.sha256 = sha256;
++      this.size = size;
++    }
++
++    @Override public boolean equals(Object other) {
++      if (!(other instanceof Release)) return false;
++      Release r = (Release) other;
++      return Objects.equals(releaseId, r.releaseId) && Objects.equals(runtimeFingerprint, r.runtimeFingerprint)
++        && Objects.equals(sha256, r.sha256) && size == r.size;
++    }
++    @Override public int hashCode() { return Objects.hash(releaseId, runtimeFingerprint, sha256, size); }
++  }
++
++  public static final class Selection {
++    public final Release release;
++    public final File bundleFile;
++    public final String attemptId;
++    private Selection(Release release, File bundleFile, String attemptId) {
++      this.release = release;
++      this.bundleFile = bundleFile;
++      this.attemptId = attemptId;
++    }
++  }
++
++  private static final class State {
++    Release active, previous, pending;
++    String phase, attemptId;
++    final Set<String> rejected = new LinkedHashSet<>();
++    void clearPending() { pending = null; phase = null; attemptId = null; }
++  }
++
++  private interface Transaction<T> { T run(State state) throws IOException; }
++  private final Path root, journal;
++  private final String fingerprint;
++  private boolean didBegin;
++  private Selection selected;
++  // Keep the lease and its channel alive for the lifetime of this process.
++  private FileChannel bootLeaseChannel;
++  private FileLock bootLease;
++
++  public NitroOTABootStore(File otaDirectory, String runtimeFingerprint) throws IOException {
++    if (!digest(runtimeFingerprint)) throw new IOException("Invalid runtime fingerprint");
++    Files.createDirectories(otaDirectory.toPath());
++    root = otaDirectory.toPath().toRealPath();
++    journal = root.resolve("boot-state-v1.txt");
++    fingerprint = runtimeFingerprint;
++  }
++
++  /** Production entry point; do not follow an OTA-directory symlink. */
++  public static NitroOTABootStore openAppPrivate(File filesDir, String runtimeFingerprint) throws IOException {
++    Path ota = filesDir.toPath().toRealPath().resolve("ota");
++    if (!Files.exists(ota, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(ota);
++    if (!Files.isDirectory(ota, LinkOption.NOFOLLOW_LINKS) || !ota.toRealPath().equals(ota))
++      throw new IOException("Invalid app-private OTA directory");
++    return new NitroOTABootStore(ota.toFile(), runtimeFingerprint);
++  }
++
++  public File getRoot() { return root.toFile(); }
++
++  public File bundleFile(Release release) throws IOException {
++    validate(release);
++    return root.resolve("releases").resolve(release.sha256.substring(7)).resolve("main.hbc").toFile();
++  }
++
++  /** Caller must first verify the signed release and deployment authorization. */
++  public synchronized void stageVerifiedRelease(Release release) throws IOException {
++    verifyArtifact(release);
++    transaction(state -> {
++      if (state.pending != null || (state.active != null && state.active.releaseId.equals(release.releaseId))
++          || state.rejected.contains(release.releaseId) || state.rejected.size() >= 256)
++        throw new IOException("Release already pending or active");
++      if (state.previous != null && state.previous.releaseId.equals(release.releaseId))
++        throw new IOException("Use rollback for the previous release");
++      state.pending = release;
++      state.phase = "staged";
++      state.attemptId = null;
++      return null;
++    });
++  }
++
++  public synchronized void activateOnNextLaunch(String releaseId) throws IOException {
++    transaction(state -> {
++      if (state.pending == null || !"staged".equals(state.phase) || !state.pending.releaseId.equals(releaseId))
++        throw new IOException("Release not staged");
++      verifyArtifact(state.pending);
++      state.phase = "scheduled";
++      return null;
++    });
++  }
++
++  /** Reloads use the same process-local selection and do not consume new attempts. */
++  public synchronized Selection beginBoot() throws IOException {
++    if (didBegin) {
++      if (selected != null) {
++        Selection boot = selected;
++        boolean stillSelected = transaction(state -> boot.attemptId == null
++          ? boot.release.equals(state.active)
++          : "started".equals(state.phase) && boot.attemptId.equals(state.attemptId)
++            && boot.release.equals(state.pending));
++        if (!stillSelected) selected = null;
++        else if (!validArtifact(boot.release)) {
++          selected = null;
++          rejectSelection(boot);
++        }
++      }
++      return selected;
++    }
++    didBegin = true;
++    acquireBootLease();
++    Selection result = transaction(state -> {
++      if ("started".equals(state.phase)) {
++        state.rejected.add(state.pending.releaseId);
++        state.clearPending();
++      }
++      if ("scheduled".equals(state.phase)) {
++        if (validArtifact(state.pending)) {
++          state.phase = "started";
++          state.attemptId = UUID.randomUUID().toString();
++          return selection(state.pending, state.attemptId);
++        }
++        state.rejected.add(state.pending.releaseId);
++        state.clearPending();
++      }
++      if (state.active != null && !validArtifact(state.active)) {
++        state.rejected.add(state.active.releaseId);
++        state.active = state.previous;
++        state.previous = null;
++      }
++      if (state.active != null) {
++        if (validArtifact(state.active)) return selection(state.active, null);
++        state.rejected.add(state.active.releaseId);
++        state.active = null;
++      }
++      return null;
++    });
++    selected = result;
++    return result;
++  }
++
++  /** Only the native host confirms the exact selection it actually evaluated. */
++  public synchronized void markReady(Selection boot, File actualBundleFile) throws IOException {
++    if (!didBegin || boot == null || selected != boot || !actualBundleFile.equals(boot.bundleFile))
++      throw new IOException("Stale boot confirmation");
++    if (boot.attemptId == null) return;
++    transaction(state -> {
++      requirePending(state, boot);
++      verifyArtifact(boot.release);
++      state.previous = state.active;
++      state.active = state.pending;
++      state.clearPending();
++      return null;
++    });
++    selected = selection(boot.release, null);
++  }
++
++  public synchronized void rejectBoot(Selection boot) throws IOException {
++    if (!didBegin || boot == null || selected != boot) throw new IOException("Stale boot rejection");
++    selected = null;
++    rejectSelection(boot);
++  }
++
++  private void rejectSelection(Selection boot) throws IOException {
++    transaction(state -> {
++      if (boot.attemptId != null) {
++        requirePending(state, boot);
++        state.rejected.add(boot.release.releaseId);
++        state.clearPending();
++      } else {
++        if (!boot.release.equals(state.active)) throw new IOException("Stale active release");
++        state.rejected.add(boot.release.releaseId);
++        state.active = state.previous;
++        state.previous = null;
++      }
++      return null;
++    });
++  }
++
++  /** Explicit rollback; subsequent reloads in this process use embedded. */
++  public synchronized void rollbackToPrevious() throws IOException {
++    transaction(state -> {
++      if (state.pending != null) {
++        state.rejected.add(state.pending.releaseId);
++        state.clearPending();
++      } else if (state.active != null) {
++        state.rejected.add(state.active.releaseId);
++        state.active = state.previous;
++        state.previous = null;
++      }
++      return null;
++    });
++    if (didBegin) selected = null;
++  }
++
++  private static void requirePending(State state, Selection boot) throws IOException {
++    if (!"started".equals(state.phase) || !boot.attemptId.equals(state.attemptId) || !boot.release.equals(state.pending))
++      throw new IOException("Stale boot attempt");
++  }
++
++  private Selection selection(Release release, String attemptId) throws IOException {
++    return new Selection(release, bundleFile(release), attemptId);
++  }
++
++  private static boolean digest(String value) { return value != null && value.matches("sha256:[0-9a-f]{64}"); }
++  private static boolean releaseId(String value) { return value != null && value.matches("[A-Za-z0-9._:-]{1,128}"); }
++
++  private void validate(Release release) throws IOException {
++    if (release == null || !fingerprint.equals(release.runtimeFingerprint) || !digest(release.sha256)
++        || release.size <= 0 || release.size > MAX_SAFE_SIZE || !releaseId(release.releaseId))
++      throw new IOException("Invalid release metadata");
++  }
++
++  private boolean validArtifact(Release release) {
++    try { verifyArtifact(release); return true; }
++    catch (IOException | SecurityException e) { return false; }
++  }
++
++  private void verifyArtifact(Release release) throws IOException {
++    Path path = bundleFile(release).toPath();
++    if (!path.toRealPath().equals(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
++      throw new IOException("Invalid bundle path");
++    MessageDigest hash;
++    try { hash = MessageDigest.getInstance("SHA-256"); }
++    catch (NoSuchAlgorithmException e) { throw new IOException("SHA-256 unavailable", e); }
++    try (FileChannel file = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
++      if (file.size() != release.size) throw new IOException("Invalid bundle size");
++      ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
++      long count = 0;
++      int n;
++      while ((n = file.read(buffer)) != -1) {
++        count += n;
++        if (count > release.size) throw new IOException("Invalid bundle size");
++        buffer.flip();
++        hash.update(buffer);
++        buffer.clear();
++      }
++      StringBuilder hex = new StringBuilder("sha256:");
++      for (byte b : hash.digest()) {
++        hex.append(Character.forDigit((b >>> 4) & 15, 16));
++        hex.append(Character.forDigit(b & 15, 16));
++      }
++      if (count != release.size || !release.sha256.equals(hex.toString())) throw new IOException("Invalid bundle digest");
++    }
++  }
++
++  private <T> T transaction(Transaction<T> operation) throws IOException {
++    synchronized (TRANSACTION_MUTEX) {
++      Path lockPath = root.resolve("boot-state.lock");
++      if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS))
++        throw new IOException("Invalid journal lock");
++      try (FileChannel lockFile = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
++              LinkOption.NOFOLLOW_LINKS); FileLock ignored = lockFile.lock()) {
++        State state = load();
++        T result = operation.run(state);
++        persist(state);
++        return result;
++      }
++    }
++  }
++
++  private void acquireBootLease() throws IOException {
++    Path path = root.resolve("boot-owner.lock");
++    if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
++      throw new IOException("Invalid boot owner lock");
++    FileChannel channel = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
++    try {
++      FileLock lease = channel.tryLock();
++      if (lease == null) throw new IOException("Another process owns OTA boot");
++      bootLeaseChannel = channel;
++      bootLease = lease;
++    } catch (IOException | OverlappingFileLockException e) {
++      channel.close();
++      throw new IOException("Could not acquire OTA boot ownership", e);
++    }
++  }
++
++  private State load() throws IOException {
++    State state = new State();
++    if (!Files.exists(journal, LinkOption.NOFOLLOW_LINKS)) return state;
++    if (!Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Invalid journal");
++    String[] lines;
++    try (FileChannel file = FileChannel.open(journal, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
++      if (file.size() <= 0 || file.size() > 65536) throw new IOException("Invalid journal size");
++      ByteBuffer data = ByteBuffer.allocate(65537);
++      while (data.hasRemaining() && file.read(data) != -1) {}
++      if (!data.hasRemaining()) throw new IOException("Invalid journal size");
++      data.flip();
++      lines = StandardCharsets.UTF_8.newDecoder().decode(data).toString().split("\n", -1);
++    }
++    if (lines.length != 9 || !"1".equals(lines[0]) || !digest(lines[1]) || !lines[8].isEmpty())
++      throw new IOException("Invalid journal schema");
++    if (!fingerprint.equals(lines[1])) return state;
++    state.active = decodeRelease(lines[2]);
++    state.previous = decodeRelease(lines[3]);
++    state.pending = decodeRelease(lines[4]);
++    state.phase = lines[5].isEmpty() ? null : lines[5];
++    state.attemptId = lines[6].isEmpty() ? null : lines[6];
++    if (!lines[7].isEmpty()) {
++      for (String id : lines[7].split(",", -1)) {
++        if (!releaseId(id) || !state.rejected.add(id) || state.rejected.size() > 258)
++          throw new IOException("Invalid rejection journal");
++      }
++    }
++    Set<String> releaseIds = new LinkedHashSet<>();
++    for (Release release : new Release[]{state.active, state.previous, state.pending}) {
++      if (release != null && (!releaseIds.add(release.releaseId) || state.rejected.contains(release.releaseId)))
++        throw new IOException("Rejected release in boot journal");
++    }
++    if (state.pending == null) {
++      if (state.phase != null || state.attemptId != null) throw new IOException("Invalid pending journal");
++    } else {
++      if (!("staged".equals(state.phase) || "scheduled".equals(state.phase) || "started".equals(state.phase))
++          || ("started".equals(state.phase) != (state.attemptId != null))
++          || (state.attemptId != null && !state.attemptId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")))
++        throw new IOException("Invalid pending journal");
++    }
++    return state;
++  }
++
++  private Release decodeRelease(String line) throws IOException {
++    if (line.isEmpty()) return null;
++    String[] fields = line.split("\\|", -1);
++    if (fields.length != 4 || !fields[3].matches("[1-9][0-9]{0,15}")) throw new IOException("Invalid journal release");
++    Release release = new Release(fields[0], fields[1], fields[2], Long.parseLong(fields[3]));
++    validate(release);
++    return release;
++  }
++
++  private static String encodeRelease(Release r) {
++    return r == null ? "" : r.releaseId + "|" + r.runtimeFingerprint + "|" + r.sha256 + "|" + r.size;
++  }
++
++  private void persist(State state) throws IOException {
++    String content = "1\n" + fingerprint + "\n" + encodeRelease(state.active) + "\n"
++      + encodeRelease(state.previous) + "\n" + encodeRelease(state.pending) + "\n"
++      + (state.phase == null ? "" : state.phase) + "\n" + (state.attemptId == null ? "" : state.attemptId)
++      + "\n" + String.join(",", state.rejected) + "\n";
++    Path temporary = Files.createTempFile(root, ".boot-state-", ".tmp");
++    try {
++      try (FileChannel file = FileChannel.open(temporary, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
++        ByteBuffer data = StandardCharsets.UTF_8.encode(content);
++        while (data.hasRemaining()) file.write(data);
++        file.force(true);
++      }
++      Files.move(temporary, journal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++      try (FileChannel directory = FileChannel.open(root, StandardOpenOption.READ)) { directory.force(true); }
++    } finally {
++      Files.deleteIfExists(temporary);
++    }
 +  }
 +}
