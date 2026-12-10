@@ -150,7 +150,10 @@ function apiErrorMessage(body: unknown, token: string): string {
   return "Admin API rejected the request.";
 }
 
-async function adminRequest(runtime: ApiRuntime, method: "GET" | "POST", path: string, body?: unknown): Promise<unknown> {
+export async function adminRequest(
+  runtime: ApiRuntime, method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown,
+  options: { binary?: Uint8Array<ArrayBuffer>; headers?: Record<string, string>; rawResponse?: boolean } = {},
+): Promise<unknown> {
   const apiUrl = runtime.env.OTA_API_URL?.trim();
   const token = runtime.env.OTA_TOKEN?.trim();
   if (!apiUrl) throw new CliError("REQUIREMENT_MISSING", "OTA_API_URL is required for this Admin API command.", EXIT_CODES.requirement);
@@ -172,9 +175,11 @@ async function adminRequest(runtime: ApiRuntime, method: "GET" | "POST", path: s
       headers: {
         accept: "application/json",
         authorization: `Bearer ${token}`,
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(options.binary ? { "content-type": "application/octet-stream" } : body === undefined ? {} : { "content-type": "application/json" }),
+        ...options.headers,
       },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(options.binary ? { body: options.binary } : body === undefined ? {} : { body: JSON.stringify(body) }),
+      redirect: "error",
       signal: controller.signal,
     });
     const text = await response.text();
@@ -190,7 +195,7 @@ async function adminRequest(runtime: ApiRuntime, method: "GET" | "POST", path: s
       }
       throw new CliError("API_ERROR", message, EXIT_CODES.api, { status: response.status });
     }
-    return redactValue(responseBody, token);
+    return options.rawResponse ? responseBody : redactValue(responseBody, token);
   } catch (error) {
     if (error instanceof CliError) throw error;
     if (controller.signal.aborted) throw new CliError("NETWORK_TIMEOUT", `Admin API request timed out after ${timeoutMs} ms.`, EXIT_CODES.timeout);

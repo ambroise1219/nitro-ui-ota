@@ -65,7 +65,7 @@ export function validateRuntimeDescriptor(value: unknown): Omit<RuntimeInspectio
   };
 }
 
-export async function inspectRuntimeDescriptor(path: string): Promise<RuntimeInspection> {
+export async function readValidatedRuntimeDescriptor(path: string): Promise<RuntimeDescriptor> {
   let parsed: unknown;
   try {
     parsed = parseJsonUniqueKeys(await readFile(path, "utf8"));
@@ -73,5 +73,11 @@ export async function inspectRuntimeDescriptor(path: string): Promise<RuntimeIns
     if (error instanceof SyntaxError) invalid(`Runtime descriptor is not valid JSON: ${path}`);
     throw new CliError("RUNTIME_DESCRIPTOR_INVALID", `Runtime descriptor could not be read: ${path}`, EXIT_CODES.validation);
   }
-  return { path, ...validateRuntimeDescriptor(parsed) };
+  validateRuntimeDescriptor(parsed);
+  return parsed as RuntimeDescriptor;
+}
+
+export async function inspectRuntimeDescriptor(path: string): Promise<RuntimeInspection> {
+  const descriptor = await readValidatedRuntimeDescriptor(path);
+  return { path, ...validateRuntimeDescriptor(descriptor) };
 }

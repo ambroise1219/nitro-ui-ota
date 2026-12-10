@@ -8,10 +8,11 @@
   "files": ["dist", "README.md", "examples"],
   "dependencies": {
     "@ota/nitroui-adapter": "workspace:*",
-    "@ota/security": "workspace:*"
+    "@ota/security": "workspace:*",
+    "@ota/protocol": "workspace:*"
   },
   "scripts": {
-    "build": "bun build src/bin.ts --target=node --outfile dist/bin/ota.js",
+    "build": "bun build src/bin.ts --target=node --conditions=bun --outfile dist/bin/ota.js",
     "test": "bun test",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },

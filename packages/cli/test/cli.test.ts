@@ -110,7 +110,7 @@ describe("ota CLI", () => {
     expect(io.stderrLines.join("")).toContain("UNSUPPORTED_COMMAND");
     expect(io.stderrLines.join("")).toContain("Admin API workflow is not ready");
     const runtimeRegistration = runtime();
-    expect(await runCli(["runtime", "register", "./runtime.json"], runtimeRegistration)).toBe(2);
+    expect(await runCli(["events", "send"], runtimeRegistration)).toBe(2);
     expect(runtimeRegistration.stderrLines.join("")).toContain("UNSUPPORTED_COMMAND");
   });
 

@@ -9,9 +9,15 @@ import {
   validateApiBaseUrl,
   validateCreateProjectInput,
 } from "./api.js";
-import { CliError, EXIT_CODES, asCliError, redactText } from "./errors.js";
-import { inspectRuntimeDescriptor } from "./runtime-descriptor.js";
-import { validateRelease } from "./release.js";
+import { CliError, EXIT_CODES, asCliError, redactText, redactValue } from "./errors.js";
+import { inspectRuntimeDescriptor, readValidatedRuntimeDescriptor } from "./runtime-descriptor.js";
+import { importReleasePublicKeys, saveVerifiedManifest, validateRelease } from "./release.js";
+import { buildLocalOta, prepareLocalRelease, readRuntimeProvenance, signRuntimeProvenance } from "./local.js";
+import {
+  registerRuntime, createRelease, uploadReleaseArtifact, finalizeRelease, listReleases,
+  listChannels, createChannel, publishChannel, setRollout, rollbackChannel, listDeployments, channelMetrics,
+} from "./vertical-api.js";
+import { lstat, stat } from "node:fs/promises";
 
 export interface CliRuntime {
   cwd: string;
@@ -46,12 +52,12 @@ function parseArguments(argv: string[]): ParsedArguments {
 }
 
 function writeSuccess(runtime: CliRuntime, json: boolean, command: string, data: unknown, human: string): void {
-  runtime.stdout(json ? `${JSON.stringify({ ok: true, command, data }, null, 2)}\n` : `${human}\n`);
+  runtime.stdout(json ? `${JSON.stringify({ ok: true, command, data: redactValue(data, runtime.env.OTA_TOKEN?.trim()) }, null, 2)}\n` : `${human}\n`);
 }
 
 function writeFailure(runtime: CliRuntime, json: boolean, command: string, error: CliError): void {
   const safeMessage = redactText(error.message, runtime.env.OTA_TOKEN?.trim());
-  const payload = { ok: false, command, error: { code: error.code, message: safeMessage, ...(error.details ? { details: error.details } : {}) } };
+  const payload = { ok: false, command, error: { code: error.code, message: safeMessage, ...(error.details ? { details: redactValue(error.details, runtime.env.OTA_TOKEN?.trim()) } : {}) } };
   if (json) runtime.stdout(`${JSON.stringify(payload, null, 2)}\n`);
   else runtime.stderr(`Error [${error.code}]: ${safeMessage}\n`);
 }
@@ -66,20 +72,36 @@ function helpText(): string {
     "  apps list                      List applications from the Admin API",
     "  apps create <spec.json>        Create an application and its platform identities",
     "  runtime inspect [runtime.json] Validate the NitroUI runtime.json descriptor",
+    "  runtime sign <runtime.json> <key-id> <envelope.json>  Sign build provenance offline",
+    "  runtime register <envelope.json>  Register signed runtime provenance",
+    "  build <project-root> <target-runtime.json> <output-dir>  Build a compatible NitroUI OTA (Bun)",
+    "  release prepare <build-dir> <release-dir>  Pack HBC into a new content-addressed release",
+    "  release create <app-uuid> <runtime.json> <source-commit> <build-id>",
+    "  release list <app-uuid>",
+    "  release upload <app-uuid> <release-id> <file> <kind> <content-type>",
+    "  release finalize <app-uuid> <release-id> <release-dir>  Request server signature and verify local release",
     "  release validate [directory]  Verify a signed manifest and local artifacts",
+    "  channels list <app-uuid>",
+    "  channels create <app-uuid> <platform> <environment> <name>",
+    "  channels publish <app-uuid> <channel-uuid> <release-id> <percentage> <profile> <change-class>",
+    "  channels deployments <app-uuid> <channel-uuid>",
+    "  channels metrics <app-uuid> <channel-uuid>",
+    "  rollout set <app-uuid> <channel-uuid> <percentage> <true|false>",
+    "  rollback <app-uuid> <channel-uuid> <release-id>",
     "",
     "Not available yet:",
-    "  login/logout, build, runtime register, release create/inspect/publish, rollout,",
-    "  rollback, channels list and signing-key administration (server workflows are missing or disabled).",
+    "  login/logout, release inspect/publish (publish via channels publish),",
+    "  signing-key administration and client event ingestion (native clients only).",
     "", "Global options:", "  --help                         Show help", "  --version                      Show CLI version",
     "  --json                         Emit machine-readable JSON", "  --config <path>                Use a specific ota.config.json",
     "", "Environment:", "  OTA_API_URL                    Admin API base URL (HTTPS required outside localhost)",
     "  OTA_TOKEN                      Admin API bearer token (never persisted or displayed)",
     "  OTA_TIMEOUT_MS                 API timeout in milliseconds (default: 10000)",
+    "  OTA_BUILD_SIGNING_KEY_FILE      Protected Ed25519 PKCS8 key path for offline runtime sign only",
     "",
     "Release validation:",
     "  Configure release.publicKeys in ota.config.json with trusted Ed25519 SPKI public PEM keys.",
-    "  Private keys are rejected and are never needed by the CLI.",
+    "  Private keys are rejected in config; release signing is performed by the server.",
   ].join("\n");
 }
 
@@ -218,11 +240,10 @@ function humanRelease(data: Awaited<ReturnType<typeof validateRelease>>): string
 
 function isUnsupportedCommand(args: string[]): boolean {
   const [group, subcommand] = args;
-  if (["login", "logout", "build", "rollback", "rollout", "deployments"].includes(group ?? "")) return true;
+  if (["login", "logout", "deployments", "events"].includes(group ?? "")) return true;
   if (group === "app" && subcommand === "configure") return true;
-  if (group === "runtime" && subcommand === "register") return true;
-  if (group === "release" && ["create", "inspect", "publish", "upload"].includes(subcommand ?? "")) return true;
-  return (group === "channels" && subcommand === "list") || group === "keys" || group === "signing-keys";
+  if (group === "release" && ["inspect", "publish"].includes(subcommand ?? "")) return true;
+  return group === "keys" || group === "signing-keys";
 }
 
 export async function runCli(argv: string[], runtime: CliRuntime): Promise<number> {
@@ -239,7 +260,7 @@ export async function runCli(argv: string[], runtime: CliRuntime): Promise<numbe
     if (args.includes("--help") || args.length === 0) { runtime.stdout(`${helpText()}\n`); return EXIT_CODES.success; }
 
     const [group, subcommand, ...rest] = args;
-    command = ["apps", "projects", "runtime", "release"].includes(group ?? "") ? `${group} ${subcommand ?? ""}`.trim() : group;
+    command = ["apps", "projects", "runtime", "release", "channels", "rollout"].includes(group ?? "") ? `${group} ${subcommand ?? ""}`.trim() : group;
 
     if (group === "doctor" && subcommand === undefined) {
       const data = await runDoctor(runtime, parsed.config);
@@ -277,6 +298,76 @@ export async function runCli(argv: string[], runtime: CliRuntime): Promise<numbe
       const data = await inspectRuntimeDescriptor(descriptorPath);
       writeSuccess(runtime, parsed.json, command, data, humanRuntime(data));
       return EXIT_CODES.success;
+    }
+    const api = { env: runtime.env, fetch: runtime.fetch };
+    const path = (value: string) => resolve(runtime.cwd, value);
+    const result = (data: unknown, human?: string): number => {
+      const safeData = redactValue(data, runtime.env.OTA_TOKEN?.trim());
+      writeSuccess(runtime, parsed!.json, command, safeData, human ?? JSON.stringify(safeData, null, 2));
+      return EXIT_CODES.success;
+    };
+    if (group === "runtime" && subcommand === "sign" && rest.length === 3) {
+      const keyFile = runtime.env.OTA_BUILD_SIGNING_KEY_FILE;
+      return result(await signRuntimeProvenance(path(rest[0]!), rest[1]!, keyFile ? path(keyFile) : undefined, path(rest[2]!)));
+    }
+    if (group === "runtime" && subcommand === "register" && rest.length === 1) {
+      const envelope = await readRuntimeProvenance(path(rest[0]!));
+      return result(await registerRuntime(api, envelope));
+    }
+    if (group === "build" && args.length === 4) {
+      return result(await buildLocalOta(path(args[1]!), path(args[2]!), path(args[3]!), runtime.bunVersion));
+    }
+    if (group === "release" && subcommand === "prepare" && rest.length === 2) {
+      return result(await prepareLocalRelease(path(rest[0]!), path(rest[1]!)));
+    }
+    if (group === "release" && subcommand === "create" && rest.length === 4) {
+      return result(await createRelease(api, rest[0]!, await readValidatedRuntimeDescriptor(path(rest[1]!)), rest[2]!, rest[3]!));
+    }
+    if (group === "release" && subcommand === "list" && rest.length === 1) {
+      return result(await listReleases(api, rest[0]!));
+    }
+    if (group === "release" && subcommand === "upload" && rest.length === 5) {
+      return result(await uploadReleaseArtifact(api, rest[0]!, rest[1]!, path(rest[2]!), rest[3]!, rest[4]!));
+    }
+    if (group === "release" && subcommand === "finalize" && rest.length === 3) {
+      const config = await loadConfig(parsed.config, runtime.cwd);
+      const keys = config?.config.release?.publicKeys;
+      importReleasePublicKeys(keys);
+      const directory = path(rest[2]!);
+      if (!(await stat(directory).catch(() => null))?.isDirectory()) {
+        throw new CliError("RELEASE_INVALID", "Local release directory does not exist.", EXIT_CODES.validation);
+      }
+      const existing = await lstat(resolve(directory, "manifest.json")).catch(error => {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+        throw new CliError("RELEASE_INVALID", "Local manifest path cannot be accessed.", EXIT_CODES.validation);
+      });
+      if (existing) throw new CliError("RELEASE_INVALID", "manifest.json already exists; validate it locally instead.", EXIT_CODES.validation);
+      const manifest = await finalizeRelease(api, rest[0]!, rest[1]!);
+      const token = runtime.env.OTA_TOKEN?.trim();
+      if (token && JSON.stringify(manifest).includes(token)) throw new CliError("API_ERROR", "Admin API echoed credentials in the release manifest.", EXIT_CODES.api);
+      const verified = await saveVerifiedManifest(directory, manifest, keys);
+      return result(verified, humanRelease(verified));
+    }
+    if (group === "channels" && subcommand === "list" && rest.length === 1) {
+      return result(await listChannels(api, rest[0]!));
+    }
+    if (group === "channels" && subcommand === "create" && rest.length === 4) {
+      return result(await createChannel(api, rest[0]!, rest[1]!, rest[2]!, rest[3]!));
+    }
+    if (group === "channels" && subcommand === "publish" && rest.length === 6) {
+      return result(await publishChannel(api, rest[0]!, rest[1]!, rest[2]!, rest[3]!, rest[4]!, rest[5]!));
+    }
+    if (group === "channels" && subcommand === "deployments" && rest.length === 2) {
+      return result(await listDeployments(api, rest[0]!, rest[1]!));
+    }
+    if (group === "channels" && subcommand === "metrics" && rest.length === 2) {
+      return result(await channelMetrics(api, rest[0]!, rest[1]!));
+    }
+    if (group === "rollout" && subcommand === "set" && rest.length === 4) {
+      return result(await setRollout(api, rest[0]!, rest[1]!, rest[2]!, rest[3]!));
+    }
+    if (group === "rollback" && args.length === 4) {
+      return result(await rollbackChannel(api, args[1]!, args[2]!, args[3]!));
     }
     if (group === "release" && subcommand === "validate" && rest.length <= 1) {
       const config = await loadConfig(parsed.config, runtime.cwd);
