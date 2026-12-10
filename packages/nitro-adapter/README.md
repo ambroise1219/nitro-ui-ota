@@ -64,6 +64,14 @@ const ota = await buildNitroBundle({
 
 OTA mode emits exactly `main.hbc`, `runtime.json`, and `runtime.fingerprint`. It generates the framework source and native assets in a temporary directory to prove compatibility, compares the resulting descriptor with the target native descriptor, then discards those native build inputs. A mismatch in app identity, platform, architecture, minimum OS, NitroUI/React/native modules, framework ID, Hermes compiler/HBC, flags, lockfile, patches, native assets, asset resolver, or manifest schema rejects the build.
 
+### Atomic artifact publication
+
+Each build stages the complete artifact set in a unique sibling generation directory named `.ota-<output basename>-generation-XXXXXX`. The adapter writes and validates every file, synchronizes files and directories, then atomically renames a relative directory symlink into `outputDirectory`. Native mode publishes all five entries together; OTA mode publishes only its three files. Existing readers of the old generation are not disrupted, and concurrent successful writers publish complete generations (last switch wins).
+
+The returned `bundlePath`, `runtimePath`, `fingerprintPath` and native paths point directly into the immutable generation, not the mutable output alias. Existing callers using `outputDirectory/main.hbc` still work; readers of multiple artifacts must pin the generation once (e.g. `realpath(outputDirectory)`) or use the returned paths to avoid crossing a concurrent switch. Never modify a published generation. Previous generations are deliberately retained; remove unreferenced generations only when no reader/build can still use them. A failed write or validation before the switch leaves the previous alias intact. Crash before the switch may leave an orphan generation or temporary switch directory; clean these offline. If a durability sync fails after the switch, the complete new generation may already be visible and is retained; inspect the alias before retrying.
+
+A new or empty output directory is supported. An old non-empty real directory or unmanaged symlink is rejected rather than replacing it non-atomically: select a fresh output path or migrate it offline. Atomic switching and directory fsync require local POSIX rename/symlink semantics; Windows and filesystems without these guarantees are unsupported. Generations are private to the build user by default and immutable by adapter contract, not an OS security boundary against that user. Use a trusted output parent, and do not allow another process to rename or modify its contents except cooperating publishers.
+
 The native version/build are included as descriptive metadata. They are excluded from the compatibility fingerprint unless `nativeBuild.compatibilityRevision` is explicitly supplied for a native change that is not represented by another field. The computed `nativeBuild.configurationSha256` and public signing identity are compatibility inputs and are always fingerprinted.
 
 The native project digest includes selected source and build files such as Swift/Objective-C, Xcode project settings, entitlements, `Info.plist`, Podfile/lockfile, Kotlin/Java/C++, Gradle scripts/properties, version catalogs, CMake, manifests, and ProGuard rules. It excludes generated build output, Pods, DerivedData, `.gradle`, `.build`, `xcuserdata`, `local.properties`, local signing files, service-account config files, and signing/password/token values in selected property/build settings. File paths are relative to the platform directory and sorted deterministically. Native module discovery reads `.nitro/<platform>/packages.json`; if NitroUI has generated only the other platform's inventory, the adapter uses that shared generated inventory and fingerprints every listed module source tree.
@@ -84,7 +92,9 @@ For an Android production build, pass `signing: { profile: 'production', package
 - Bun version, lockfile digest, sorted patch-file digests, bundler plugin order, and React Compiler setting.
 - Native asset tree digest, asset resolver version, bundle format, and manifest schema version.
 
-The descriptor uses strict JSON canonicalization compatible with RFC 8785 for JSON values. Unsupported values, accessors, cycles, sparse arrays, non-finite numbers, and lone Unicode surrogates are rejected. Paths used for native project, module, patch, lockfile, entry, and asset fingerprints are resolved with `realpath`; paths escaping the application root and unapproved symlinks fail closed.
+The descriptor uses strict JSON canonicalization compatible with RFC 8785 for JSON values. Unsupported values, accessors, cycles, sparse arrays, non-finite numbers, and lone Unicode surrogates are rejected. Project-owned fingerprint inputs are read through no-follow file handles, with containment and device/inode/size/mtime/ctime checks at enumeration, before opening, after opening, after reading, and again at the end of each tree fingerprint. Directory traversal similarly checks the directory handle and its path before/after enumeration. Paths escaping the application root and non-ignored child symlinks fail closed; ignored generated directories are not traversed. The initial project root and explicitly resolved module/toolchain roots are canonicalized first.
+
+**Portable limits:** Node/Bun do not expose portable descriptor-relative `openat`/`openat2`, directory enumeration by file descriptor, or execution by file descriptor. Path rechecks and inode comparison close the ordinary enumerate/replace/read race, but cannot prove a filesystem-wide atomic snapshot against a hostile same-UID writer, a swap-and-restore between checks, hard-link aliases, mount changes, or changes while external compilers run. Use an exclusively controlled checkout/dependency tree and private temporary/output directories on a local POSIX filesystem. Do not run builds against concurrently edited or untrusted source trees. For stronger isolation, build from an immutable snapshot/container and use OS-specific descriptor-relative traversal. The installed NitroUI/Hermes toolchain is trusted; the adapter checks the compiler and bytecode inputs before/after inspection.
 
 ## How the framework ID is proven
 
@@ -125,3 +135,17 @@ The host should catch resolver/evaluation failures, use the embedded bundle for 
 `@ota/client-core` defines the host contract and pure boot-state transitions, but no Swift/Kotlin bridge, persistent state store, Ed25519 verifier, download manager, or native activation code is implemented here. Those pieces and physical-device tests remain required before claiming OTA loading is operational. Tests must cover release builds, offline startup, signature/hash rejection, first-launch crashes, rollback, process death, native module initialization, and iOS/Android asset behavior.
 
 Static imports of images and fonts remain native resources. Changing them changes the asset digest and rejects OTA compatibility; use the protocol's explicit external-asset mechanism for independently downloadable resources. Store-policy classification still applies to every update.
+
+## Node-compatible runtime descriptor API
+
+The root export remains the Bun build-adapter API. For a Node.js control-plane process that only needs schema validation and fingerprinting, build the standalone entrypoint:
+
+```sh
+bun run --filter @ota/nitroui-adapter build
+```
+
+```ts
+import { validateRuntimeDescriptor, runtimeFingerprintPayload } from '@ota/nitroui-adapter/runtime-descriptor'
+```
+
+The subpath exposes TypeScript source to Bun/types and a bundled ESM file to Node; it does not import the NitroUI build toolchain.
