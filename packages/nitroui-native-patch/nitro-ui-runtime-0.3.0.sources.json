@@ -1,0 +1,9 @@
+{
+  "package": "nitro-ui-runtime",
+  "version": "0.3.0",
+  "sourceFiles": {
+    "Sources/NitroUIRuntime/NitroUIAppDelegate.swift": "f3ff65f4700571f324204e05e8d257494bfbae45ac57d2d3b00d5987a3f79d0a",
+    "Sources/NitroUIRuntime/NitroUISceneDelegate.swift": "8db2443d2a75676f15020a06b6af5b53fc0bee92d7f5bbefb227b814f2db43f7",
+    "android/src/main/java/com/margelo/nitroui/runtime/NitroActivity.kt": "dff35de501ef0d8001e8e7a9f9565d4eb94a175f90cb3cb631a404d644fdc891"
+  }
+}
