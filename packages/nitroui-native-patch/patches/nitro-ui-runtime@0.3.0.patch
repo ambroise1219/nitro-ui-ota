@@ -112,10 +112,10 @@ index 0000000..56dde77
 +}
 diff --git a/Sources/NitroUIRuntime/NitroOTABootStore.swift b/Sources/NitroUIRuntime/NitroOTABootStore.swift
 new file mode 100644
-index 0000000..1276e3d
+index 0000000..02d1533
 --- /dev/null
 +++ b/Sources/NitroUIRuntime/NitroOTABootStore.swift
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,400 @@
 +public import Foundation
 +import CryptoKit
 +import Darwin
@@ -215,7 +215,9 @@ index 0000000..1276e3d
 +              !state.rejected.contains(release.releaseId), state.rejected.count < 256 else {
 +          throw NitroOTABootError.invalidTransition
 +        }
-+        if state.previous?.releaseId == release.releaseId {
++        // A newer signed deployment may intentionally target the previous
++        // healthy release, but the same release ID must never change content.
++        if let previous = state.previous, previous.releaseId == release.releaseId, previous != release {
 +          throw NitroOTABootError.invalidTransition
 +        }
 +        state.pending = Pending(release: release, phase: "staged", attemptId: nil)
@@ -267,8 +269,7 @@ index 0000000..1276e3d
 +      bootLease = try acquireBootLease()
 +      let result: NitroOTABootSelection? = try transaction { state in
 +        if let pending = state.pending, pending.phase == "started" {
-+          reject(pending.release, in: &state)
-+          state.pending = nil
++          rejectPending(in: &state)
 +        }
 +        if var pending = state.pending, pending.phase == "scheduled" {
 +          if (try? verifyArtifact(pending.release)) != nil {
@@ -278,13 +279,10 @@ index 0000000..1276e3d
 +            state.pending = pending
 +            return try selection(pending.release, attempt: attempt)
 +          }
-+          reject(pending.release, in: &state)
-+          state.pending = nil
++          rejectPending(in: &state)
 +        }
 +        if let active = state.active, (try? verifyArtifact(active)) == nil {
-+          reject(active, in: &state)
-+          state.active = state.previous
-+          state.previous = nil
++          demoteActive(in: &state)
 +        }
 +        if let active = state.active {
 +          if (try? verifyArtifact(active)) != nil { return try selection(active, attempt: nil) }
@@ -337,13 +335,10 @@ index 0000000..1276e3d
 +              pending.attemptId == attempt, pending.release == boot.release else {
 +          throw NitroOTABootError.invalidTransition
 +        }
-+        reject(pending.release, in: &state)
-+        state.pending = nil
++        rejectPending(in: &state)
 +      } else {
 +        guard state.active == boot.release else { throw NitroOTABootError.invalidTransition }
-+        reject(boot.release, in: &state)
-+        state.active = state.previous
-+        state.previous = nil
++        demoteActive(in: &state)
 +      }
 +    }
 +  }
@@ -353,17 +348,33 @@ index 0000000..1276e3d
 +  public func rollbackToPrevious() throws {
 +    try locked {
 +      try transaction { state in
-+        if let pending = state.pending {
-+          reject(pending.release, in: &state)
-+          state.pending = nil
-+        } else if let active = state.active {
-+          reject(active, in: &state)
-+          state.active = state.previous
-+          state.previous = nil
++        if state.pending != nil {
++          rejectPending(in: &state)
++        } else if state.active != nil {
++          demoteActive(in: &state)
 +        }
 +      }
 +      if didBegin { selected = nil }
 +    }
++  }
++
++  private func rejectPending(in state: inout State) {
++    guard let pending = state.pending else { return }
++    reject(pending.release, in: &state)
++    // Do not leave a failed rollback candidate reachable as previous.
++    if state.previous?.releaseId == pending.release.releaseId { state.previous = nil }
++    state.pending = nil
++  }
++
++  private func demoteActive(in state: inout State) {
++    guard let active = state.active else { return }
++    reject(active, in: &state)
++    state.active = state.previous
++    state.previous = nil
++    // Local fallback can promote a previously healthy release while a server
++    // rollback to that same release is staged. Consume the pending alias,
++    // keeping the already accepted sequence, rather than retrying it.
++    if let active = state.active, state.pending?.release == active { state.pending = nil }
 +  }
 +
 +  private func reject(_ release: NitroOTARelease, in state: inout State) {
@@ -472,8 +483,13 @@ index 0000000..1276e3d
 +    guard state.rejected.count <= 258, Set(state.rejected).count == state.rejected.count,
 +          state.rejected.allSatisfy(Self.isReleaseId) else { throw NitroOTABootError.invalidState }
 +    for release in [state.active, state.previous, state.pending?.release].compactMap({ $0 }) { try validate(release) }
-+    let ids = [state.active, state.previous, state.pending?.release].compactMap({ $0?.releaseId })
-+    guard Set(ids).count == ids.count else { throw NitroOTABootError.invalidState }
++    if let active = state.active {
++      guard state.previous?.releaseId != active.releaseId,
++            state.pending?.release.releaseId != active.releaseId else { throw NitroOTABootError.invalidState }
++    }
++    if let previous = state.previous, let pending = state.pending?.release, previous.releaseId == pending.releaseId {
++      guard previous == pending else { throw NitroOTABootError.invalidState }
++    }
 +    guard [state.active, state.previous, state.pending?.release].compactMap({ $0 }).allSatisfy({
 +      !state.rejected.contains($0.releaseId)
 +    }) else { throw NitroOTABootError.invalidState }
@@ -922,10 +938,10 @@ index 0000000..61e16a5
 +}
 diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java
 new file mode 100644
-index 0000000..7de8d48
+index 0000000..eec3dc6
 --- /dev/null
 +++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTABootStore.java
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,411 @@
 +package com.margelo.nitroui.runtime;
 +
 +import java.io.File;
@@ -1038,8 +1054,10 @@ index 0000000..7de8d48
 +      if (state.pending != null || (state.active != null && state.active.releaseId.equals(release.releaseId))
 +          || state.rejected.contains(release.releaseId) || state.rejected.size() >= 256)
 +        throw new IOException("Release already pending or active");
-+      if (state.previous != null && state.previous.releaseId.equals(release.releaseId))
-+        throw new IOException("Use rollback for the previous release");
++      // A server rollback is a new signed deployment, not a new artifact
++      // identity for an already known release ID.
++      if (state.previous != null && state.previous.releaseId.equals(release.releaseId) && !state.previous.equals(release))
++        throw new IOException("Previous release metadata mismatch");
 +      state.pending = release;
 +      state.highestSequence = verified.sequence;
 +      state.phase = "staged";
@@ -1079,8 +1097,7 @@ index 0000000..7de8d48
 +    acquireBootLease();
 +    Selection result = transaction(state -> {
 +      if ("started".equals(state.phase)) {
-+        state.rejected.add(state.pending.releaseId);
-+        state.clearPending();
++        rejectPending(state);
 +      }
 +      if ("scheduled".equals(state.phase)) {
 +        if (validArtifact(state.pending)) {
@@ -1088,13 +1105,10 @@ index 0000000..7de8d48
 +          state.attemptId = UUID.randomUUID().toString();
 +          return selection(state.pending, state.attemptId);
 +        }
-+        state.rejected.add(state.pending.releaseId);
-+        state.clearPending();
++        rejectPending(state);
 +      }
 +      if (state.active != null && !validArtifact(state.active)) {
-+        state.rejected.add(state.active.releaseId);
-+        state.active = state.previous;
-+        state.previous = null;
++        demoteActive(state);
 +      }
 +      if (state.active != null) {
 +        if (validArtifact(state.active)) return selection(state.active, null);
@@ -1133,13 +1147,10 @@ index 0000000..7de8d48
 +    transaction(state -> {
 +      if (boot.attemptId != null) {
 +        requirePending(state, boot);
-+        state.rejected.add(boot.release.releaseId);
-+        state.clearPending();
++        rejectPending(state);
 +      } else {
 +        if (!boot.release.equals(state.active)) throw new IOException("Stale active release");
-+        state.rejected.add(boot.release.releaseId);
-+        state.active = state.previous;
-+        state.previous = null;
++        demoteActive(state);
 +      }
 +      return null;
 +    });
@@ -1149,16 +1160,29 @@ index 0000000..7de8d48
 +  public synchronized void rollbackToPrevious() throws IOException {
 +    transaction(state -> {
 +      if (state.pending != null) {
-+        state.rejected.add(state.pending.releaseId);
-+        state.clearPending();
++        rejectPending(state);
 +      } else if (state.active != null) {
-+        state.rejected.add(state.active.releaseId);
-+        state.active = state.previous;
-+        state.previous = null;
++        demoteActive(state);
 +      }
 +      return null;
 +    });
 +    if (didBegin) selected = null;
++  }
++
++  private static void rejectPending(State state) {
++    state.rejected.add(state.pending.releaseId);
++    // A failed rollback candidate must no longer be reachable as previous.
++    if (state.previous != null && state.previous.releaseId.equals(state.pending.releaseId)) state.previous = null;
++    state.clearPending();
++  }
++
++  private static void demoteActive(State state) {
++    state.rejected.add(state.active.releaseId);
++    state.active = state.previous;
++    state.previous = null;
++    // Local fallback can promote a previously healthy release while a server
++    // rollback to it is staged. Consume the pending alias, not its sequence.
++    if (state.active != null && state.active.equals(state.pending)) state.clearPending();
 +  }
 +
 +  private static void requirePending(State state, Selection boot) throws IOException {
@@ -1273,11 +1297,17 @@ index 0000000..7de8d48
 +          throw new IOException("Invalid rejection journal");
 +      }
 +    }
-+    Set<String> releaseIds = new LinkedHashSet<>();
 +    for (Release release : new Release[]{state.active, state.previous, state.pending}) {
-+      if (release != null && (!releaseIds.add(release.releaseId) || state.rejected.contains(release.releaseId)))
++      if (release != null && state.rejected.contains(release.releaseId))
 +        throw new IOException("Rejected release in boot journal");
 +    }
++    if (state.active != null &&
++        ((state.previous != null && state.active.releaseId.equals(state.previous.releaseId)) ||
++         (state.pending != null && state.active.releaseId.equals(state.pending.releaseId))))
++      throw new IOException("Duplicate active release in boot journal");
++    if (state.previous != null && state.pending != null &&
++        state.previous.releaseId.equals(state.pending.releaseId) && !state.previous.equals(state.pending))
++      throw new IOException("Conflicting previous release metadata in boot journal");
 +    if (state.pending == null) {
 +      if (state.phase != null || state.attemptId != null) throw new IOException("Invalid pending journal");
 +    } else {
