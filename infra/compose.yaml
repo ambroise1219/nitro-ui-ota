@@ -1,0 +1,83 @@
+name: ota-dev
+
+services:
+  postgres:
+    image: postgres:17.12-alpine3.25
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ota_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-ota_bootstrap}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set a local-only password}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:?Set POSTGRES_APP_USER in .env}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}
+      POSTGRES_MIGRATOR_USER: ${POSTGRES_MIGRATOR_USER:?Set POSTGRES_MIGRATOR_USER in .env}
+      POSTGRES_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:?Set POSTGRES_MIGRATOR_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-54329}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init/001-roles.sql:/docker-entrypoint-initdb.d/001-roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  rustfs:
+    image: rustfs/rustfs:1.0.5
+    depends_on:
+      volume-permission-helper:
+        condition: service_completed_successfully
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env}
+      RUSTFS_OBS_LOGGER_LEVEL: info
+      RUSTFS_OBS_LOG_DIRECTORY: /logs
+    ports:
+      - "127.0.0.1:${S3_PORT:-9000}:9000"
+      - "127.0.0.1:${S3_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - rustfs-data:/data
+      - rustfs-logs:/logs
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS --connect-timeout 3 --max-time 5 http://127.0.0.1:9000/health/ready >/dev/null
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  volume-permission-helper:
+    image: alpine:3.22.2
+    network_mode: none
+    volumes:
+      - rustfs-data:/data
+      - rustfs-logs:/logs
+    command:
+      - sh
+      - -ec
+      - |
+        for directory in /data /logs; do
+          owner="$(stat -c '%u:%g' "$$directory")"
+          if [ "$$owner" != "10001:10001" ]; then
+            chown -R 10001:10001 "$$directory"
+          fi
+        done
+    restart: "no"
+
+volumes:
+  postgres-data:
+    name: ota-dev-postgres-data
+  rustfs-data:
+    name: ota-dev-rustfs-data
+  rustfs-logs:
+    name: ota-dev-rustfs-logs
