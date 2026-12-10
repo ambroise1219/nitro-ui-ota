@@ -1,0 +1,22 @@
+{
+  "projectId": "123e4567-e89b-42d3-a456-426614174000",
+  "name": "Example Mobile App",
+  "slug": "example-mobile-app",
+  "platforms": [
+    {
+      "platform": "ios",
+      "applicationIdentifier": "com.example.mobile",
+      "attestationConfig": {
+        "teamId": "ABCDE12345",
+        "appAttestEnvironment": "production"
+      }
+    },
+    {
+      "platform": "android",
+      "applicationIdentifier": "com.example.mobile",
+      "attestationConfig": {
+        "signingCertificateSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  ]
+}

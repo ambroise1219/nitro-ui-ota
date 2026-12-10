@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "defaults": {
+    "app": "app_public_example",
+    "platform": "ios",
+    "environment": "staging",
+    "channel": "preview"
+  },
+  "runtime": { "descriptor": "./runtime.json" },
+  "release": { "directory": "./dist/ota" }
+}
