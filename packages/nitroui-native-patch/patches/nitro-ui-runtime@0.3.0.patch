@@ -1355,10 +1355,10 @@ index 0000000..eec3dc6
 +}
 diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java
 new file mode 100644
-index 0000000..5002c80
+index 0000000..0e1aba0
 --- /dev/null
 +++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,147 @@
 +package com.margelo.nitroui.runtime;
 +
 +import java.io.IOException;
@@ -1386,7 +1386,27 @@ index 0000000..5002c80
 +  public final String runtimeFingerprint;
 +  final String scope;
 +  private final String platform, application, environment, channel, format, framework;
-+  private final Map<String, PublicKey> releaseKeys, deploymentKeys;
++  private final Map<String, byte[]> releaseKeys, deploymentKeys;
++  private final Ed25519Engine engine;
++
++  /** Verifies one detached Ed25519 signature against a 44-byte SPKI DER public key. */
++  public interface Ed25519Engine {
++    boolean verify(byte[] spkiDer, byte[] message, byte[] signature) throws GeneralSecurityException;
++  }
++  /**
++   * Used only when the platform has no Ed25519 provider (Android before API 33). The host sets it once, before
++   * constructing a verifier, to an audited implementation it bundles (e.g. BouncyCastle). Same algorithm, never a downgrade.
++   */
++  public static volatile Ed25519Engine fallbackEngine;
++  /** Test hook: behave as a platform without an Ed25519 provider. */
++  static volatile boolean ignorePlatformProvider;
++  private static final Ed25519Engine PLATFORM = (der, message, signature) -> {
++    PublicKey key = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(der));
++    Signature verifier = Signature.getInstance("Ed25519");
++    verifier.initVerify(key);
++    verifier.update(message);
++    return verifier.verify(signature);
++  };
 +
 +  public static final class SignedPayload {
 +    private final byte[] bytes;
@@ -1413,26 +1433,34 @@ index 0000000..5002c80
 +    this.channel = channel; this.runtimeFingerprint = runtimeFingerprint; this.format = bundleFormat;
 +    this.framework = frameworkId;
 +    this.scope = String.join("|", application, platform, environment, channel);
++    this.engine = selectEngine();
 +    this.releaseKeys = importKeys(releaseKeys); this.deploymentKeys = importKeys(deploymentKeys);
 +  }
 +  private static boolean matches(String value, String pattern) { return value != null && value.matches(pattern); }
-+  private static Map<String, PublicKey> importKeys(Map<String, byte[]> keys) throws IOException {
-+    if (keys == null || keys.isEmpty()) throw new IOException("No trusted signing keys");
-+    Map<String, PublicKey> result = new HashMap<>();
-+    try {
-+      // No provider fallback or downgrade: Android must actually provide Ed25519.
-+      KeyFactory factory = KeyFactory.getInstance("Ed25519");
-+      Signature.getInstance("Ed25519");
-+      for (Map.Entry<String, byte[]> entry : keys.entrySet()) {
-+        byte[] der = entry.getValue();
-+        if (!matches(entry.getKey(), "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}") || der == null || der.length != 44 ||
-+            !Arrays.equals(PREFIX, Arrays.copyOf(der, 12))) throw new IOException("Invalid Ed25519 SPKI DER");
-+        result.put(entry.getKey(), factory.generatePublic(new X509EncodedKeySpec(der.clone())));
-+      }
-+      return Collections.unmodifiableMap(result);
-+    } catch (GeneralSecurityException e) { throw new IOException("Ed25519 provider unavailable or invalid key", e); }
++  private static Ed25519Engine selectEngine() throws IOException {
++    if (!ignorePlatformProvider) {
++      try {
++        KeyFactory.getInstance("Ed25519");
++        Signature.getInstance("Ed25519");
++        return PLATFORM;
++      } catch (GeneralSecurityException e) { /* no platform provider: only the host's Ed25519 implementation remains */ }
++    }
++    Ed25519Engine fallback = fallbackEngine;
++    if (fallback == null) throw new IOException("Ed25519 provider unavailable");
++    return fallback;
 +  }
-+  private static String authenticate(SignedPayload input, Map<String, PublicKey> keys) throws IOException {
++  private static Map<String, byte[]> importKeys(Map<String, byte[]> keys) throws IOException {
++    if (keys == null || keys.isEmpty()) throw new IOException("No trusted signing keys");
++    Map<String, byte[]> result = new HashMap<>();
++    for (Map.Entry<String, byte[]> entry : keys.entrySet()) {
++      byte[] der = entry.getValue();
++      if (!matches(entry.getKey(), "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}") || der == null || der.length != 44 ||
++          !Arrays.equals(PREFIX, Arrays.copyOf(der, 12))) throw new IOException("Invalid Ed25519 SPKI DER");
++      result.put(entry.getKey(), der.clone());
++    }
++    return Collections.unmodifiableMap(result);
++  }
++  private String authenticate(SignedPayload input, Map<String, byte[]> keys) throws IOException {
 +    if (input == null || input.bytes.length == 0 || input.bytes.length > 16384 ||
 +        !matches(input.signature, "[A-Za-z0-9_-]{86}") || !keys.containsKey(input.keyId))
 +      throw new IOException("Invalid signed payload");
@@ -1441,10 +1469,7 @@ index 0000000..5002c80
 +      byte[] sig = Base64.getUrlDecoder().decode(input.signature);
 +      if (sig.length != 64 || !Base64.getUrlEncoder().withoutPadding().encodeToString(sig).equals(input.signature))
 +        throw new IOException("Noncanonical signature encoding");
-+      Signature verifier = Signature.getInstance("Ed25519");
-+      verifier.initVerify(keys.get(input.keyId));
-+      verifier.update(input.bytes);
-+      if (!verifier.verify(sig)) throw new IOException("Invalid signature");
++      if (!engine.verify(keys.get(input.keyId).clone(), input.bytes.clone(), sig)) throw new IOException("Invalid signature");
 +      return new String(input.bytes, StandardCharsets.US_ASCII);
 +    } catch (GeneralSecurityException | IllegalArgumentException e) { throw new IOException("Signature verification failed", e); }
 +  }

@@ -16,7 +16,36 @@ public final class JavaBootStoreHarness {
       new NitroOTAVerifier.SignedPayload(Base64.getDecoder().decode(args[7]), args[8], args[9]));
   }
 
+  private static final java.util.concurrent.atomic.AtomicInteger fallbackCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+  /** OTA_TEST_ENGINE simulates a platform without Ed25519 (Android before API 33) and its host-supplied engine. */
+  private static void configureEngine() {
+    String engine = System.getenv("OTA_TEST_ENGINE");
+    if (engine == null) return;
+    NitroOTAVerifier.ignorePlatformProvider = true;
+    switch (engine) {
+      case "fallback-none": NitroOTAVerifier.fallbackEngine = null; break;
+      case "fallback-reject": NitroOTAVerifier.fallbackEngine = (der, message, signature) -> { fallbackCalls.incrementAndGet(); return false; }; break;
+      case "fallback-jca": NitroOTAVerifier.fallbackEngine = (der, message, signature) -> {
+        fallbackCalls.incrementAndGet();
+        java.security.Signature verifier = java.security.Signature.getInstance("Ed25519");
+        verifier.initVerify(java.security.KeyFactory.getInstance("Ed25519").generatePublic(new java.security.spec.X509EncodedKeySpec(der)));
+        verifier.update(message);
+        return verifier.verify(signature);
+      }; break;
+      default: throw new IllegalArgumentException(engine);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    configureEngine();
+    try { run(args); } finally {
+      // The fallback must really have verified the signatures, not been bypassed.
+      if (System.getenv("OTA_TEST_ENGINE") != null && args[2].startsWith("stage") && fallbackCalls.get() == 0) System.exit(9);
+    }
+  }
+
+  private static void run(String[] args) throws Exception {
     File root = new File(args[0]);
     String channel = System.getenv("OTA_TEST_CHANNEL");
     NitroOTAVerifier verifier = new NitroOTAVerifier("app_pub_0123456789abcdef", "android",
