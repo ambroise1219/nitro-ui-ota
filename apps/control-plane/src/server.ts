@@ -37,6 +37,7 @@ import { PostgresRateLimiter, type RateLimiter } from "./rate-limit.js";
 import type { DistributionPolicyEvaluator } from "./policy.js";
 import { computeRuntimeDescriptorFingerprint, type UpdateDeliveryDependencies, type VerifiedRuntimeDescriptor } from "./signing.js";
 import { registerReleaseLifecycle } from "./release-lifecycle.js";
+import { registerAdminInstallations } from "./admin-installations.js";
 import { registerArtifactDownloadRoute } from "./artifact-downloads.js";
 import { EventIngestionError, ingestClientEvents, recordDelivery } from "./telemetry.js";
 import type { ArtifactStore } from "@ota/storage";
@@ -929,6 +930,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
   });
 
   registerReleaseLifecycle(app, dependencies);
+  registerAdminInstallations(app, dependencies);
   registerArtifactDownloadRoute(app, dependencies.artifactDownloads);
 
   app.get("/healthz", { schema: { hide: true } }, async () => ({ status: "ok" }));

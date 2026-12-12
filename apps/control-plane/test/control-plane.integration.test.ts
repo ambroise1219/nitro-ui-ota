@@ -1389,13 +1389,15 @@ integration("Control Plane PostgreSQL integration", () => {
       const eventChallenge=(await lifecycle.inject({method:"POST",url:"/api/v1/client/attestation-challenge",payload:{}})).json<{challengeId:string;nonce:string}>();
       const batch=ClientEventsBatchRequestSchema.parse({
         schemaVersion:1,applicationPublicId:fixtures.appA.publicId,platform:"ios",installationId:"lifecycle-installation",
-        events:[{eventId:randomUUID(),installationId:"lifecycle-installation",deploymentId:firstDeployment.deploymentId,releaseId:first.releaseId,runtimeFingerprint:fixtures.appA.fingerprint,type:"startup_confirmed",occurredAt:new Date().toISOString()}],
+        events:[{eventId:randomUUID(),installationId:"lifecycle-installation",deploymentId:firstDeployment.deploymentId,releaseId:first.releaseId,runtimeFingerprint:fixtures.appA.fingerprint,type:"startup_confirmed",occurredAt:new Date().toISOString(),detail:"activated after cold start"}],
         attestation:{...checkInput.attestation,challengeId:eventChallenge.challengeId,nonce:eventChallenge.nonce,token:"placeholder"},
       });
       batch.attestation!.token=JSON.stringify({...JSON.parse(checkInput.attestation.token),nonce:eventChallenge.nonce,requestHash:computeClientEventsRequestHash(batch,eventChallenge.nonce),previousCounter:1,assertionCounter:2});
       const eventResult=await lifecycle.inject({method:"POST",url:"/api/v1/client/events",payload:batch});
       expect(eventResult.statusCode).toBe(200);
       expect(eventResult.json()).toEqual({schemaVersion:1,accepted:1,duplicates:0});
+      const timeline=await lifecycle.inject({method:"GET",url:`${base}/installations/lifecycle-installation/events`,headers});
+      expect(timeline.json<{data:{type:string;detail:string|null}[]}>().data).toMatchObject([{type:"startup_confirmed",detail:"activated after cold start"}]);
       const roll=await rollback();
       expect(roll.statusCode).toBe(201);
       expect(roll.json<Deployment>().releaseId).toBe(first.releaseId);
@@ -1409,6 +1411,95 @@ integration("Control Plane PostgreSQL integration", () => {
       const list=await lifecycle.inject({method:"GET",url:`${channel}/deployments`,headers});
       expect(list.json<{items:Deployment[]}>().items.filter(d=>d.status==="active")).toHaveLength(1);
     } finally { await lifecycle.close(); await rm(directory,{recursive:true,force:true}); }
+  });
+
+  it("derives per-installation deployment state, timelines and failure counts for admins", async () => {
+    const org = fixtures.organizationA;
+    const now = Date.now();
+    const at = (seconds: number) => new Date(now - seconds * 1000);
+    const ids = { confirmed: `inst-confirmed-${randomUUID()}`, failed: `inst-failed-${randomUUID()}`, idle: `inst-idle-${randomUUID()}`, outsider: `inst-outsider-${randomUUID()}` };
+    const seeded = await withTenantTransaction(fixturePool, org, async (client) => {
+      const application = await seedApplication(client, org, fixtures.projectA, "android", `sha256:${"9".repeat(64)}`, `installs-${randomUUID().slice(0, 8)}`);
+      const release = await seedRelease(client, org, application, "installs");
+      const artifact = await seedArtifact(client, org, application, "9");
+      await client.query("INSERT INTO release_artifacts (id, organization_id, application_id, release_id, artifact_id, kind) VALUES ($1,$2,$3,$4,$5,'bundle')", [randomUUID(), org, application.id, release.id, artifact.id]);
+      await markReleaseReady(client, org, application.id, release.id);
+      const deployment = async (sequence: number) => {
+        const id = randomUUID(), publicId = `dep_${randomBytes(12).toString("base64url")}`;
+        await client.query(
+          `INSERT INTO deployments (id, organization_id, application_id, app_platform_id, channel_id, release_id, runtime_profile_id,
+             deployment_id, sequence, status, rollout_id, rollout_percentage, rollout_paused, rollout_salt, distribution_profile, change_class, issued_at, expires_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,100,false,$11,'internal','bug-fix',$12,$13)`,
+          [id, org, application.id, application.platformId, application.channelId, release.id, application.runtimeProfileId, publicId, sequence,
+            `rollout_${randomBytes(12).toString("base64url")}`, randomBytes(32), at(600), new Date(now + 3_600_000)]);
+        return { id, publicId };
+      };
+      const old = await deployment(1);
+      await client.query("UPDATE deployments SET status='superseded' WHERE organization_id=$1 AND id=$2", [org, old.id]);
+      const current = await deployment(2);
+      const install = async (installationId: string, lastSeenSecondsAgo: number) => client.query(
+        "INSERT INTO installations (id, organization_id, application_id, app_platform_id, installation_id, platform, last_seen_at) VALUES ($1,$2,$3,$4,$5,'android',$6)",
+        [randomUUID(), org, application.id, application.platformId, installationId, at(lastSeenSecondsAgo)]);
+      const receipt = (installationId: string, deploymentId: string, secondsAgo: number) => client.query(
+        "INSERT INTO delivery_receipts (organization_id, application_id, deployment_id, release_id, installation_id, runtime_fingerprint, delivered_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        [org, application.id, deploymentId, release.id, installationId, application.fingerprint, at(secondsAgo)]);
+      const event = (installationId: string, deploymentId: string | null, type: string, secondsAgo: number, errorCode: string | null = null, detail?: string) => client.query(
+        `INSERT INTO update_events (id, organization_id, application_id, event_id, installation_id, deployment_id, release_id, runtime_fingerprint, event_type, occurred_at, error_code, metadata)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)`,
+        [randomUUID(), org, application.id, `evt-${randomUUID()}`, installationId, deploymentId, deploymentId ? release.id : null, application.fingerprint, type, at(secondsAgo), errorCode,
+          JSON.stringify(detail ? { detail } : {})]);
+      await install(ids.confirmed, 10); await install(ids.failed, 20); await install(ids.idle, 30); await install(ids.outsider, 5);
+      for (const id of [ids.confirmed, ids.failed, ids.idle]) await receipt(id, old.id, 500);
+      await receipt(ids.confirmed, current.id, 100); await receipt(ids.failed, current.id, 100);
+      // Batched events arrive out of order: confirmation is recorded before the download that preceded it.
+      await event(ids.confirmed, current.id, "startup_confirmed", 50);
+      await event(ids.confirmed, current.id, "download_started", 90);
+      await event(ids.confirmed, current.id, "download_completed", 80);
+      await event(ids.failed, current.id, "download_started", 90);
+      await event(ids.failed, current.id, "startup_failed", 40, null, "TypeError: undefined is not a function (activate)");
+      await event(ids.idle, old.id, "startup_confirmed", 400);
+      await event(ids.outsider, null, "update_check", 5);
+      return { application, current, old };
+    });
+    const base = `/api/v1/admin/applications/${seeded.application.id}`;
+    const get = (url: string, token = fixtures.tokenA) => app.inject({ method: "GET", url: `${base}${url}`, headers: { authorization: `Bearer ${token}` } });
+
+    const listed = await get(`/channels/${seeded.application.channelId}/installations`);
+    expect(listed.statusCode).toBe(200);
+    const body = listed.json<{ deploymentId: string; data: { installationId: string; state: string; releaseId: string | null; offeredAt: string | null; lastEvent: { type: string } | null }[]; nextCursor: string | null }>();
+    expect(body.deploymentId).toBe(seeded.current.publicId);
+    expect(body.data.map((row) => [row.installationId, row.state])).toEqual([[ids.confirmed, "confirmed"], [ids.failed, "failed"], [ids.idle, "not_offered"]]);
+    expect(body.data[2]!.offeredAt).toBeNull();
+    expect(body.data[2]!.lastEvent?.type).toBe("startup_confirmed");
+    expect(body.nextCursor).toBeNull();
+
+    const page = await get(`/channels/${seeded.application.channelId}/installations?limit=1`);
+    const firstPage = page.json<{ data: { installationId: string }[]; nextCursor: string }>();
+    expect(firstPage.data.map((row) => row.installationId)).toEqual([ids.confirmed]);
+    const second = (await get(`/channels/${seeded.application.channelId}/installations?limit=1&cursor=${firstPage.nextCursor}`)).json<{ data: { installationId: string }[] }>();
+    expect(second.data.map((row) => row.installationId)).toEqual([ids.failed]);
+    expect((await get(`/channels/${seeded.application.channelId}/installations?cursor=bogus`)).statusCode).toBe(400);
+
+    const filtered = (await get(`/channels/${seeded.application.channelId}/installations?state=not_offered`)).json<{ data: { installationId: string }[] }>();
+    expect(filtered.data.map((row) => row.installationId)).toEqual([ids.idle]);
+    const previous = (await get(`/channels/${seeded.application.channelId}/installations?deploymentId=${seeded.old.publicId}`)).json<{ data: { installationId: string; state: string }[] }>();
+    expect(previous.data.find((row) => row.installationId === ids.idle)?.state).toBe("confirmed");
+    expect(previous.data.find((row) => row.installationId === ids.failed)?.state).toBe("offered");
+
+    const timeline = await get(`/installations/${ids.failed}/events`);
+    expect(timeline.statusCode).toBe(200);
+    expect(timeline.json<{ data: { type: string; errorCode: string | null; detail: string | null; deploymentId: string }[] }>().data).toMatchObject([
+      { type: "startup_failed", errorCode: null, detail: "TypeError: undefined is not a function (activate)", deploymentId: seeded.current.publicId },
+      { type: "download_started", errorCode: null, detail: null },
+    ]);
+    expect((await get(`/installations/inst-unknown-${randomUUID()}/events`)).statusCode).toBe(404);
+
+    const errors = await get(`/channels/${seeded.application.channelId}/errors`);
+    expect(errors.json()).toEqual({ deploymentId: seeded.current.publicId, counts: [{ type: "startup_failed", errorCode: null, installations: 1 }] });
+
+    // Tenant isolation: another organization's token cannot see this application.
+    expect((await get(`/installations/${ids.failed}/events`, fixtures.tokenB)).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: `${base}/channels/${seeded.application.channelId}/errors`, headers: {} })).statusCode).toBe(401);
   });
 
 });
