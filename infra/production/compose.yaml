@@ -1,0 +1,77 @@
+# Production stack on a single host: PostgreSQL (internal network only), one-shot migrations, Control Plane on loopback.
+# Put the TLS reverse proxy in front of 127.0.0.1:${OTA_HTTP_PORT}. Secrets live outside the repository (see production.md).
+name: ota
+
+services:
+  postgres:
+    image: postgres:17.12-alpine3.25
+    env_file: .env
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ../postgres/init/001-roles.sql:/docker-entrypoint-initdb.d/001-roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    image: ota-control-plane:${OTA_IMAGE_TAG:?Set OTA_IMAGE_TAG to the deployed commit}
+    build: ../..
+    command: ["bun", "run", "--filter", "@ota/control-plane", "migrate"]
+    environment:
+      MIGRATOR_DATABASE_URL: postgresql://ota_migrator:${POSTGRES_MIGRATOR_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  control-plane:
+    image: ota-control-plane:${OTA_IMAGE_TAG:?Set OTA_IMAGE_TAG to the deployed commit}
+    environment:
+      DATABASE_URL: postgresql://ota_admin:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      CLIENT_DATABASE_URL: postgresql://ota_client:${POSTGRES_CLIENT_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      ATTESTATION_DATABASE_URL: postgresql://ota_attestation:${POSTGRES_ATTESTATION_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    # Delivery (artifact store, signing key, HMAC key, public origin) stays off until this file exists: fail-closed.
+    env_file:
+      - path: delivery.env
+        required: false
+    volumes:
+      - artifacts:/var/lib/ota/artifacts
+      - ${OTA_SECRETS_DIR:-/srv/ota/secrets}:/run/ota-secrets:ro
+    ports:
+      - "127.0.0.1:${OTA_HTTP_PORT:-18080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # Provisioning only: `docker compose --profile provisioning run --rm token` with OTA_TOKEN_* set. Never a running service.
+  token:
+    image: ota-control-plane:${OTA_IMAGE_TAG:?Set OTA_IMAGE_TAG to the deployed commit}
+    profiles: ["provisioning"]
+    command: ["bun", "run", "--filter", "@ota/control-plane", "create-token"]
+    environment:
+      TOKEN_ADMIN_DATABASE_URL: postgresql://ota_token_admin:${POSTGRES_TOKEN_ADMIN_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      OTA_TOKEN_ORGANIZATION_ID: ${OTA_TOKEN_ORGANIZATION_ID:-}
+      OTA_TOKEN_NAME: ${OTA_TOKEN_NAME:-}
+      OTA_TOKEN_SCOPES: ${OTA_TOKEN_SCOPES:-}
+      OTA_TOKEN_PROJECT_ID: ${OTA_TOKEN_PROJECT_ID:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+    name: ota-postgres-data
+  artifacts:
+    name: ota-artifacts

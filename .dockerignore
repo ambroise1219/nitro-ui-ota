@@ -1,0 +1,10 @@
+.git
+.github
+.worktrees
+**/node_modules
+**/dist
+**/build
+graphify-out
+.env
+.env.*
+infra/production/*.env
