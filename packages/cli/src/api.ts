@@ -33,6 +33,7 @@ export interface CreateApplicationInput {
       teamId?: string;
       appAttestEnvironment?: "development" | "production";
       signingCertificateSha256?: string;
+      attestationMode?: "required" | "optional";
     };
   }>;
 }
@@ -98,8 +99,13 @@ export function validateCreateApplicationInput(value: unknown): CreateApplicatio
       invalidApplicationInput(`platforms[${index}].applicationIdentifier has an invalid bundle/package identifier format.`);
     }
     if (!isRecord(platform.attestationConfig)) invalidApplicationInput(`platforms[${index}].attestationConfig must be an object.`);
-    assertAllowedKeys(platform.attestationConfig, ["teamId", "appAttestEnvironment", "signingCertificateSha256"], `platforms[${index}].attestationConfig`);
+    assertAllowedKeys(platform.attestationConfig, ["teamId", "appAttestEnvironment", "signingCertificateSha256", "attestationMode"], `platforms[${index}].attestationConfig`);
     const config = platform.attestationConfig;
+    if (config.attestationMode !== undefined && config.attestationMode !== "required" && config.attestationMode !== "optional") {
+      invalidApplicationInput(`platforms[${index}].attestationConfig.attestationMode must be required or optional.`);
+    }
+    // Omitted means required on the server; sent only when given so the stored config stays as written.
+    const mode = config.attestationMode === undefined ? {} : { attestationMode: config.attestationMode as "required" | "optional" };
     if (platform.platform === "ios") {
       const teamId = requiredString(config.teamId, `platforms[${index}].attestationConfig.teamId`, 20);
       if (teamId.length < 10) invalidApplicationInput(`platforms[${index}].attestationConfig.teamId must contain at least 10 characters.`);
@@ -107,12 +113,12 @@ export function validateCreateApplicationInput(value: unknown): CreateApplicatio
         invalidApplicationInput(`platforms[${index}].attestationConfig.appAttestEnvironment must be development or production.`);
       }
       if (config.signingCertificateSha256 !== undefined) invalidApplicationInput("iOS attestationConfig cannot contain signingCertificateSha256.");
-      platforms.push({ platform: "ios", applicationIdentifier, attestationConfig: { teamId, appAttestEnvironment: config.appAttestEnvironment } });
+      platforms.push({ platform: "ios", applicationIdentifier, attestationConfig: { teamId, appAttestEnvironment: config.appAttestEnvironment, ...mode } });
     } else {
       const signingCertificateSha256 = requiredString(config.signingCertificateSha256, `platforms[${index}].attestationConfig.signingCertificateSha256`, 64);
       if (!/^[a-f0-9]{64}$/.test(signingCertificateSha256)) invalidApplicationInput("Android signingCertificateSha256 must contain 64 lowercase hexadecimal characters.");
       if (config.teamId !== undefined || config.appAttestEnvironment !== undefined) invalidApplicationInput("Android attestationConfig cannot contain iOS Team ID or App Attest environment fields.");
-      platforms.push({ platform: "android", applicationIdentifier, attestationConfig: { signingCertificateSha256 } });
+      platforms.push({ platform: "android", applicationIdentifier, attestationConfig: { signingCertificateSha256, ...mode } });
     }
   }
   return { projectId, name, slug, platforms };

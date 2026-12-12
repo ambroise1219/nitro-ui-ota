@@ -192,6 +192,40 @@ describe("ota CLI", () => {
     expect(JSON.stringify(jsonOutput(io))).toContain("app_pub_1234567890abcdef");
   });
 
+  it("passes attestationMode through, and refuses an unknown mode before any request", async () => {
+    const cwd = await temporaryDirectory();
+    const specification = {
+      projectId: "123e4567-e89b-42d3-a456-426614174000",
+      name: "Juridicto",
+      slug: "juridicto",
+      platforms: [
+        { platform: "android", applicationIdentifier: "com.example.juridicto", attestationConfig: { signingCertificateSha256: "a".repeat(64), attestationMode: "optional" } },
+        { platform: "ios", applicationIdentifier: "com.example.juridicto", attestationConfig: { teamId: "ABCDE12345", appAttestEnvironment: "production", attestationMode: "required" } },
+      ],
+    };
+    await writeFile(join(cwd, "application.json"), JSON.stringify(specification));
+    let requests = 0;
+    let requestBody: unknown;
+    const io = runtime({
+      cwd,
+      env: { OTA_API_URL: "https://ota.example.test", OTA_TOKEN: "app-token" },
+      fetch: (async (_input, init) => {
+        requests += 1;
+        requestBody = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({ id: "app-1", projectId: specification.projectId, publicId: "app_pub_1234567890abcdef", name: "Juridicto", slug: "juridicto", platforms: ["android", "ios"] }), { status: 201 });
+      }) as typeof fetch,
+    });
+    expect(await runCli(["apps", "create", "application.json", "--json"], io)).toBe(0);
+    expect(requestBody).toEqual(specification);
+
+    specification.platforms[0]!.attestationConfig.attestationMode = "off";
+    await writeFile(join(cwd, "application.json"), JSON.stringify(specification));
+    const rejected = runtime({ cwd, env: io.env, fetch: io.fetch });
+    expect(await runCli(["apps", "create", "application.json", "--json"], rejected)).not.toBe(0);
+    expect(JSON.stringify(jsonOutput(rejected))).toContain("attestationMode must be required or optional");
+    expect(requests).toBe(1);
+  });
+
   it("redacts a token echoed by an API error", async () => {
     const token = "top-secret-token";
     const io = runtime({

@@ -44,7 +44,7 @@ The current Control Plane implements these authenticated workflows:
 
 Project-scoped tokens can list only their project and its applications. They cannot create projects; the Control Plane enforces that restriction. The list commands return the opaque `nextCursor` when another page is available.
 
-`apps create` accepts a JSON request matching the current Control Plane schema. It requires a project UUID, name, slug and at least one platform. iOS requires a Team ID and App Attest environment. Android requires the public signing certificate SHA-256 digest. See [`examples/application.json`](./examples/application.json). The CLI validates the specification before sending it; tenant and project authorization remain server-side.
+`apps create` accepts a JSON request matching the current Control Plane schema. It requires a project UUID, name, slug and at least one platform. iOS requires a Team ID and App Attest environment. Android requires the public signing certificate SHA-256 digest. Each platform may set `attestationConfig.attestationMode` to `required` (the server default when omitted) or `optional`, which accepts clients without a provider attestation while Ed25519 signatures and SHA-256 checks stay mandatory. See [`examples/application.json`](./examples/application.json). The CLI validates the specification before sending it; tenant and project authorization remain server-side.
 
 ### Vertical release workflow
 
