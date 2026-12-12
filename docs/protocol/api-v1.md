@@ -675,7 +675,13 @@ GET /api/v1/client/artifacts/{sha256}?expires=...&signature=... returns raw byte
 
 ### Rate limits and local development
 
-Challenge, update-check and events each allow 180 requests per 60-second window per IP and route family; registration allows 30. The rate limiter emits RateLimit-Limit and RateLimit-Remaining, plus Retry-After in seconds on 429; database limiter unavailability fails closed with 503. Artifact fetch is limited by the capability validity, not by these rate-limit counters. Production expects a correctly configured TLS deployment; no automatic forwarding-header trust is configured. Only update-check can bypass native proof, with all four conditions: NODE_ENV is not production, OTA_ALLOW_UNATTESTED_LOCAL=true, request environment=development and source address loopback. This is not a general testing token; events still require attestation.
+Challenge, update-check and events each allow 180 requests per 60-second window per IP and route family; registration allows 30. The rate limiter emits RateLimit-Limit and RateLimit-Remaining, plus Retry-After in seconds on 429; database limiter unavailability fails closed with 503. Artifact fetch is limited by the capability validity, not by these rate-limit counters. Production expects a correctly configured TLS deployment; no automatic forwarding-header trust is configured. Only update-check can bypass native proof, with all four conditions: NODE_ENV is not production, OTA_ALLOW_UNATTESTED_LOCAL=true, request environment=development and source address loopback. This is not a general testing token; events still require attestation in that case.
+
+An application platform created with `attestationConfig.attestationMode: "optional"` (default `"required"`, fixed at creation because app_platforms is immutable):
+- update-check and events accept requests without `attestation`, in any environment.
+- A proof that is sent is still verified.
+- Clients must keep verifying both Ed25519 signatures and every artifact SHA-256.
+- Without attestation, events for a platform in `"required"` mode return 401 CLIENT_ATTESTATION_REQUIRED.
 
 ### Operational endpoints
 

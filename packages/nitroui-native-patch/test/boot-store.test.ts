@@ -248,6 +248,22 @@ for (const platform of ["swift", "java"] as const) {
       expect(run(root, "stage-raw", valid)).toBe("staged")
     }, 30000)
 
+    test("without a platform Ed25519 provider, staging uses only the host engine and fails closed without one", () => {
+      if (platform !== "java") return
+      const root = freshRoot()
+      const id = artifact(root, "rel_fallback1", "fallback bundle")
+      // Same signed pair, three engines: a real one accepts, a rejecting one refuses, none at all refuses.
+      expect(run(root, "stage", id.args, 0, fingerprint, { ...keyEnv, OTA_TEST_ENGINE: "fallback-jca" })).toBe("staged")
+      const other = freshRoot()
+      const otherId = artifact(other, "rel_fallback2", "fallback bundle 2")
+      expect(() => run(other, "stage", otherId.args, 0, fingerprint, { ...keyEnv, OTA_TEST_ENGINE: "fallback-reject" })).toThrow()
+      expect(() => run(other, "stage", otherId.args, 0, fingerprint, { ...keyEnv, OTA_TEST_ENGINE: "fallback-none" })).toThrow()
+      // A provider listed first that cannot import public keys (AndroidKeyStore on Android 13+) is skipped, not trusted.
+      const third = freshRoot()
+      const thirdId = artifact(third, "rel_keystore1", "keystore-first bundle")
+      expect(run(third, "stage", thirdId.args, 0, fingerprint, { ...keyEnv, OTA_TEST_ENGINE: "keystore-first" })).toBe("staged")
+    })
+
     test("correctly signed incompatible identity, artifact, policy and timestamps fail closed", () => {
       const root = freshRoot()
       const one = artifact(root, "rel_identity-1", "signed")

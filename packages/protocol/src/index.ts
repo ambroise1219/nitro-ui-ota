@@ -533,7 +533,8 @@ export const ClientEventsBatchRequestSchema = z
     platform: PlatformSchema,
     installationId: z.string().min(16).max(128),
     events: z.array(ClientEventSchema).min(1).max(100),
-    attestation: ClientAttestationSchema,
+    // Absent only for an application platform configured with attestationMode "optional".
+    attestation: ClientAttestationSchema.optional(),
   })
   .strict()
   .superRefine((batch, context) => {

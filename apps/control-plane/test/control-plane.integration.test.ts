@@ -144,6 +144,7 @@ async function seedApplication(
   platform: "ios" | "android",
   fingerprint: string,
   suffix: string,
+  attestationMode?: "optional",
 ): Promise<AppFixture> {
   const id = randomUUID();
   const publicId = `app_pub_${randomBytes(18).toString("base64url")}`;
@@ -156,7 +157,7 @@ async function seedApplication(
   const applicationIdentifier = `com.example.${suffix.toLowerCase()}.${platform}`;
   const attestationConfig = platform === "ios"
     ? { teamId: "TEAM123456", appAttestEnvironment: "development" }
-    : { signingCertificateSha256: "d".repeat(64) };
+    : { signingCertificateSha256: "d".repeat(64), ...(attestationMode ? { attestationMode } : {}) };
 
   await client.query(
     `INSERT INTO applications (id, organization_id, project_id, public_id, name, slug)
@@ -889,6 +890,73 @@ integration("Control Plane PostgreSQL integration", () => {
     await noVerifierApp.close();
   });
 
+  it("serves an attestationMode optional platform without a provider proof, and only that platform", async () => {
+    const suffix = `optional-${randomUUID().slice(0, 8)}`;
+    let optionalApp!: AppFixture;
+    await withTenantTransaction(fixturePool, fixtures.organizationA, async (client) => {
+      optionalApp = await seedApplication(client, fixtures.organizationA, fixtures.projectA, "android", `sha256:${"9".repeat(64)}`, suffix, "optional");
+    });
+    const noVerifierApp = await buildServer({ pool, clientPool, attestationPool, logger: false });
+    const previousNodeEnv = process.env.NODE_ENV;
+    try {
+      // Production, a remote caller and no attestation verifier at all: only the configured mode can explain a 200.
+      process.env.NODE_ENV = "production";
+      const installationId = `installation-${randomUUID()}`;
+      const unattested = await noVerifierApp.inject({
+        method: "POST", url: "/api/v1/client/update-check", remoteAddress: "203.0.113.10",
+        payload: updateCheckBody(optionalApp, { installationId }),
+      });
+      expect(unattested.statusCode).toBe(200);
+      expect(unattested.json()).toEqual({ status: "no-update" });
+
+      const required = await noVerifierApp.inject({
+        method: "POST", url: "/api/v1/client/update-check", remoteAddress: "203.0.113.10",
+        payload: updateCheckBody(fixtures.appC),
+      });
+      expect(required.statusCode).toBe(503);
+      expect(required.json<{ error: { code: string } }>().error.code).toBe("CLIENT_ATTESTATION_UNAVAILABLE");
+
+      const event = (application: AppFixture, installation: string) => ({
+        schemaVersion: 1, applicationPublicId: application.publicId, platform: application.platform, installationId: installation,
+        events: [{ eventId: randomUUID(), installationId: installation, runtimeFingerprint: application.fingerprint, type: "update_check", occurredAt: new Date().toISOString() }],
+      });
+      const events = await noVerifierApp.inject({ method: "POST", url: "/api/v1/client/events", remoteAddress: "203.0.113.10", payload: event(optionalApp, installationId) });
+      expect(events.statusCode).toBe(200);
+      expect(events.json()).toEqual({ schemaVersion: 1, accepted: 1, duplicates: 0 });
+
+      const requiredEvents = await noVerifierApp.inject({ method: "POST", url: "/api/v1/client/events", remoteAddress: "203.0.113.10", payload: event(fixtures.appC, installationId) });
+      expect(requiredEvents.statusCode).toBe(401);
+      expect(requiredEvents.json<{ error: { code: string } }>().error.code).toBe("CLIENT_ATTESTATION_REQUIRED");
+
+      // A proof that is sent is still verified, even when the platform does not require one.
+      const forged = await noVerifierApp.inject({
+        method: "POST", url: "/api/v1/client/update-check", remoteAddress: "203.0.113.10",
+        payload: updateCheckBody(optionalApp, {
+          attestation: { schemaVersion: 1, provider: "google-play-integrity", challengeId: randomUUID(), nonce: "A".repeat(43), token: "forged" },
+        }),
+      });
+      expect(forged.statusCode).toBe(503);
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previousNodeEnv;
+      await noVerifierApp.close();
+    }
+  });
+
+  it("accepts attestationMode only from the known values when creating an application", async () => {
+    const create = (attestationMode: string) => app.inject({
+      method: "POST", url: "/api/v1/admin/applications",
+      headers: { authorization: `Bearer ${fixtures.tokenA}` },
+      payload: {
+        projectId: fixtures.projectA, name: "Sideloaded", slug: `sideloaded-${randomUUID().slice(0, 8)}`,
+        platforms: [{ platform: "android", applicationIdentifier: `com.example.sideloaded${randomUUID().slice(0, 8)}`,
+          attestationConfig: { signingCertificateSha256: "e".repeat(64), attestationMode } }],
+      },
+    });
+    expect((await create("optional")).statusCode).toBe(201);
+    expect((await create("disabled")).statusCode).toBe(400);
+  });
+
   it("keeps runtime registration closed without a trusted descriptor verifier", async () => {
     const response = await app.inject({
       method: "POST",
@@ -1324,7 +1392,7 @@ integration("Control Plane PostgreSQL integration", () => {
         events:[{eventId:randomUUID(),installationId:"lifecycle-installation",deploymentId:firstDeployment.deploymentId,releaseId:first.releaseId,runtimeFingerprint:fixtures.appA.fingerprint,type:"startup_confirmed",occurredAt:new Date().toISOString()}],
         attestation:{...checkInput.attestation,challengeId:eventChallenge.challengeId,nonce:eventChallenge.nonce,token:"placeholder"},
       });
-      batch.attestation.token=JSON.stringify({...JSON.parse(checkInput.attestation.token),nonce:eventChallenge.nonce,requestHash:computeClientEventsRequestHash(batch,eventChallenge.nonce),previousCounter:1,assertionCounter:2});
+      batch.attestation!.token=JSON.stringify({...JSON.parse(checkInput.attestation.token),nonce:eventChallenge.nonce,requestHash:computeClientEventsRequestHash(batch,eventChallenge.nonce),previousCounter:1,assertionCounter:2});
       const eventResult=await lifecycle.inject({method:"POST",url:"/api/v1/client/events",payload:batch});
       expect(eventResult.statusCode).toBe(200);
       expect(eventResult.json()).toEqual({schemaVersion:1,accepted:1,duplicates:0});
