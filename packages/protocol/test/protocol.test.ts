@@ -252,6 +252,14 @@ describe("OTA protocol v1", () => {
     const serialized = serializeClientEventsForAttestation(eventBatch, "A".repeat(43));
     expect(serialized.indexOf("event-identifier-01")).toBeLessThan(serialized.indexOf("event-identifier-02"));
     expect(serialized).toContain('"type":"startup_confirmed"');
+    // detail is signed: changing it changes the attested payload.
+    const withDetail = { ...eventBatch, events: eventBatch.events.map((event) => ({ ...event, detail: "Error: hash mismatch (download)" })) };
+    expect(ClientEventsBatchRequestSchema.safeParse(withDetail).success).toBe(true);
+    expect(serializeClientEventsForAttestation(withDetail, "A".repeat(43))).not.toBe(serialized);
+    expect(serialized).toContain('"detail":null');
+    for (const detail of ["", "x".repeat(501), "line\nbreak", "\u001b[31mred"]) {
+      expect(ClientEventsBatchRequestSchema.safeParse({ ...eventBatch, events: eventBatch.events.map((event) => ({ ...event, detail })) }).success).toBe(false);
+    }
     expect(ClientEventsBatchRequestSchema.safeParse({
       ...eventBatch,
       events: [{ eventId: "event-identifier-03", installationId: "installation-identifier-123", type: "startup_failed", occurredAt: "2026-12-10T12:00:00Z", runtimeFingerprint: fingerprint, deploymentId: "dep_abcdefgh" }],

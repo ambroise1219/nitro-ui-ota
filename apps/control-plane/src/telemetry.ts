@@ -55,6 +55,7 @@ interface ExistingEvent extends EventReference {
   event_type: string;
   occurred_at: Date;
   error_code: string | null;
+  detail: string | null;
 }
 
 /** Caller must verify provider identity and consume the challenge before invoking this transaction. */
@@ -118,11 +119,12 @@ export async function ingestClientEvents(
     const insert = await client.query(
       `INSERT INTO update_events
         (id, organization_id, application_id, event_id, installation_id, deployment_id, release_id,
-         runtime_fingerprint, event_type, occurred_at, error_code)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         runtime_fingerprint, event_type, occurred_at, error_code, metadata)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)
        ON CONFLICT (organization_id,event_id) DO NOTHING RETURNING id`,
       [randomUUID(), organizationId, applicationId, event.eventId, batch.installationId,
-        reference.deployment_id, reference.release_id, event.runtimeFingerprint, event.type, event.occurredAt, event.errorCode ?? null],
+        reference.deployment_id, reference.release_id, event.runtimeFingerprint, event.type, event.occurredAt, event.errorCode ?? null,
+        JSON.stringify(event.detail === undefined ? {} : { detail: event.detail })],
     );
     if (insert.rowCount) {
       accepted++;
@@ -130,7 +132,7 @@ export async function ingestClientEvents(
     }
     const previous = await client.query<ExistingEvent>(
       `SELECT application_id, installation_id, deployment_id, release_id, runtime_fingerprint,
-              event_type, occurred_at, error_code
+              event_type, occurred_at, error_code, metadata->>'detail' AS detail
        FROM update_events WHERE organization_id = $1 AND event_id = $2`,
       [organizationId, event.eventId],
     );
@@ -138,7 +140,8 @@ export async function ingestClientEvents(
     if (!row || row.application_id !== applicationId || row.installation_id !== batch.installationId ||
         row.deployment_id !== reference.deployment_id || row.release_id !== reference.release_id ||
         row.runtime_fingerprint !== event.runtimeFingerprint || row.event_type !== event.type ||
-        row.occurred_at.getTime() !== occurredAt || row.error_code !== (event.errorCode ?? null)) {
+        row.occurred_at.getTime() !== occurredAt || row.error_code !== (event.errorCode ?? null) ||
+        row.detail !== (event.detail ?? null)) {
       throw new EventIngestionError("IDEMPOTENCY_CONFLICT", 409, "Event ID conflicts with a previous event.");
     }
     duplicates++;
