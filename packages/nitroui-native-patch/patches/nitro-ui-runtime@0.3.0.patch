@@ -1398,8 +1398,8 @@ index 0000000..0e1aba0
 +   * constructing a verifier, to an audited implementation it bundles (e.g. BouncyCastle). Same algorithm, never a downgrade.
 +   */
 +  public static volatile Ed25519Engine fallbackEngine;
-+  /** Test hook: behave as a platform without an Ed25519 provider. */
-+  static volatile boolean ignorePlatformProvider;
++  /** Diagnostics: verify with fallbackEngine even where the platform has Ed25519 (proves the pre-API-33 path). */
++  public static volatile boolean ignorePlatformProvider;
 +  private static final Ed25519Engine PLATFORM = (der, message, signature) -> {
 +    PublicKey key = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(der));
 +    Signature verifier = Signature.getInstance("Ed25519");
