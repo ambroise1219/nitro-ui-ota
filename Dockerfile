@@ -12,7 +12,8 @@ RUN bun install --frozen-lockfile \
  && bun run --filter @ota/attestation build \
  && bun run --filter @ota/nitroui-adapter build \
  && bun run --filter @ota/control-plane build \
- && mkdir -p /var/lib/ota/artifacts && chown node:node /var/lib/ota/artifacts
+ && install -d -m 0700 -o node -g node /var/lib/ota/artifacts
+# The filesystem store refuses an artifact root that is not owner-only (0700); a new named volume copies this mode.
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8080
 USER node
 EXPOSE 8080
