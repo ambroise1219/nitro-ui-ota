@@ -370,6 +370,7 @@ export function serializeClientEventsForAttestation(input: ClientEventsBatchRequ
       .sort((left, right) => left.eventId < right.eventId ? -1 : left.eventId > right.eventId ? 1 : 0)
       .map((event) => ({
         deploymentId: event.deploymentId ?? null,
+        detail: event.detail ?? null,
         errorCode: event.errorCode ?? null,
         eventId: event.eventId,
         installationId: event.installationId,
@@ -501,6 +502,13 @@ export const ClientErrorCodeSchema = z.enum([
 ]);
 export type ClientErrorCode = z.infer<typeof ClientErrorCodeSchema>;
 
+// Printable text only: C0/C1 control characters (newlines, ESC…) are refused.
+export const ClientEventDetailSchema = z
+  .string()
+  .min(1)
+  .max(500)
+  .refine((value) => !/[\u0000-\u001f\u007f-\u009f]/.test(value), "Event detail must be printable text.");
+
 export const ClientEventSchema = z
   .object({
     eventId: z.string().min(8).max(128),
@@ -511,6 +519,9 @@ export const ClientEventSchema = z
     occurredAt: z.string().datetime({ offset: true }),
     type: ClientEventTypeSchema,
     errorCode: ClientErrorCodeSchema.optional(),
+    // Diagnostic text for operators (exception class and message, step, HTTP status). Never user input, tokens or URLs.
+    // Control characters are refused so a hostile client cannot inject terminal sequences into an admin console.
+    detail: ClientEventDetailSchema.optional(),
   })
   .strict()
   .superRefine((event, context) => {
