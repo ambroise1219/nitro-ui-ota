@@ -1355,15 +1355,17 @@ index 0000000..eec3dc6
 +}
 diff --git a/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java
 new file mode 100644
-index 0000000..0e1aba0
+index 0000000..949704a
 --- /dev/null
 +++ b/android/src/main/java/com/margelo/nitroui/runtime/NitroOTAVerifier.java
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,171 @@
 +package com.margelo.nitroui.runtime;
 +
 +import java.io.IOException;
 +import java.nio.charset.StandardCharsets;
 +import java.security.KeyFactory;
++import java.security.Provider;
++import java.security.Security;
 +import java.security.PublicKey;
 +import java.security.Signature;
 +import java.security.GeneralSecurityException;
@@ -1394,19 +1396,40 @@ index 0000000..0e1aba0
 +    boolean verify(byte[] spkiDer, byte[] message, byte[] signature) throws GeneralSecurityException;
 +  }
 +  /**
-+   * Used only when the platform has no Ed25519 provider (Android before API 33). The host sets it once, before
-+   * constructing a verifier, to an audited implementation it bundles (e.g. BouncyCastle). Same algorithm, never a downgrade.
++   * Used when no platform provider passes the RFC 8032 self-test. On Android that is every version observed so far:
++   * Ed25519 Signature exists from API 33, but its only KeyFactory is AndroidKeyStore, which cannot import public keys.
++   * The host sets it once, before constructing a verifier, to an audited implementation it bundles (e.g. BouncyCastle).
++   * Same algorithm, never a downgrade.
 +   */
 +  public static volatile Ed25519Engine fallbackEngine;
-+  /** Diagnostics: verify with fallbackEngine even where the platform has Ed25519 (proves the pre-API-33 path). */
++  /** Diagnostics: verify with fallbackEngine even where the platform has Ed25519 (proves the fallback path). */
 +  public static volatile boolean ignorePlatformProvider;
-+  private static final Ed25519Engine PLATFORM = (der, message, signature) -> {
-+    PublicKey key = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(der));
-+    Signature verifier = Signature.getInstance("Ed25519");
-+    verifier.initVerify(key);
-+    verifier.update(message);
-+    return verifier.verify(signature);
-+  };
++  /** JCA engine bound to one provider; the default lookup can return AndroidKeyStore, which cannot import public keys. */
++  private static Ed25519Engine platform(Provider provider) {
++    return (der, message, signature) -> {
++      PublicKey key = KeyFactory.getInstance("Ed25519", provider).generatePublic(new X509EncodedKeySpec(der));
++      Signature verifier = Signature.getInstance("Ed25519", provider);
++      verifier.initVerify(key);
++      verifier.update(message);
++      return verifier.verify(signature);
++    };
++  }
++  // RFC 8032 section 7.1, test 1 (empty message): an engine is used only if it accepts this and rejects a flipped bit.
++  private static final byte[] SELF_TEST_KEY = hex("302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
++  private static final byte[] SELF_TEST_SIGNATURE = hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
++  private static boolean passesSelfTest(Ed25519Engine engine) {
++    try {
++      byte[] tampered = SELF_TEST_SIGNATURE.clone();
++      tampered[0] ^= 1;
++      return engine.verify(SELF_TEST_KEY.clone(), new byte[0], SELF_TEST_SIGNATURE.clone()) &&
++        !engine.verify(SELF_TEST_KEY.clone(), new byte[0], tampered);
++    } catch (GeneralSecurityException | RuntimeException e) { return false; }
++  }
++  private static byte[] hex(String value) {
++    byte[] out = new byte[value.length() / 2];
++    for (int i = 0; i < out.length; i++) out[i] = (byte) Integer.parseInt(value.substring(2 * i, 2 * i + 2), 16);
++    return out;
++  }
 +
 +  public static final class SignedPayload {
 +    private final byte[] bytes;
@@ -1439,14 +1462,15 @@ index 0000000..0e1aba0
 +  private static boolean matches(String value, String pattern) { return value != null && value.matches(pattern); }
 +  private static Ed25519Engine selectEngine() throws IOException {
 +    if (!ignorePlatformProvider) {
-+      try {
-+        KeyFactory.getInstance("Ed25519");
-+        Signature.getInstance("Ed25519");
-+        return PLATFORM;
-+      } catch (GeneralSecurityException e) { /* no platform provider: only the host's Ed25519 implementation remains */ }
++      Provider[] providers = Security.getProviders("KeyFactory.Ed25519");
++      if (providers != null) for (Provider provider : providers) {
++        Ed25519Engine candidate = platform(provider);
++        if (passesSelfTest(candidate)) return candidate;
++      }
 +    }
++    // No usable platform provider: only the host's Ed25519 implementation remains, and it must pass the same test.
 +    Ed25519Engine fallback = fallbackEngine;
-+    if (fallback == null) throw new IOException("Ed25519 provider unavailable");
++    if (fallback == null || !passesSelfTest(fallback)) throw new IOException("Ed25519 provider unavailable");
 +    return fallback;
 +  }
 +  private static Map<String, byte[]> importKeys(Map<String, byte[]> keys) throws IOException {

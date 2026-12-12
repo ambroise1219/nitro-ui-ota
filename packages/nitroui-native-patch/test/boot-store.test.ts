@@ -258,6 +258,10 @@ for (const platform of ["swift", "java"] as const) {
       const otherId = artifact(other, "rel_fallback2", "fallback bundle 2")
       expect(() => run(other, "stage", otherId.args, 0, fingerprint, { ...keyEnv, OTA_TEST_ENGINE: "fallback-reject" })).toThrow()
       expect(() => run(other, "stage", otherId.args, 0, fingerprint, { ...keyEnv, OTA_TEST_ENGINE: "fallback-none" })).toThrow()
+      // A provider listed first that cannot import public keys (AndroidKeyStore on Android 13+) is skipped, not trusted.
+      const third = freshRoot()
+      const thirdId = artifact(third, "rel_keystore1", "keystore-first bundle")
+      expect(run(third, "stage", thirdId.args, 0, fingerprint, { ...keyEnv, OTA_TEST_ENGINE: "keystore-first" })).toBe("staged")
     })
 
     test("correctly signed incompatible identity, artifact, policy and timestamps fail closed", () => {

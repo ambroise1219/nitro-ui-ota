@@ -22,6 +22,11 @@ public final class JavaBootStoreHarness {
   private static void configureEngine() {
     String engine = System.getenv("OTA_TEST_ENGINE");
     if (engine == null) return;
+    if (engine.equals("keystore-first")) {
+      // Android 13+ lists AndroidKeyStore first for KeyFactory.Ed25519, and it cannot import X.509 public keys.
+      java.security.Security.insertProviderAt(new KeyStoreLikeProvider(), 1);
+      return;
+    }
     NitroOTAVerifier.ignorePlatformProvider = true;
     switch (engine) {
       case "fallback-none": NitroOTAVerifier.fallbackEngine = null; break;
@@ -37,11 +42,33 @@ public final class JavaBootStoreHarness {
     }
   }
 
+  public static final class KeyStoreLikeKeyFactory extends java.security.KeyFactorySpi {
+    public KeyStoreLikeKeyFactory() {}
+    // Returns a key no Signature can use: the JVM would fail over past a throwing KeyFactory, Android does not.
+    @Override protected java.security.PublicKey engineGeneratePublic(java.security.spec.KeySpec spec) {
+      return new java.security.PublicKey() {
+        public String getAlgorithm() { return "Ed25519"; }
+        public String getFormat() { return null; }
+        public byte[] getEncoded() { return null; }
+      };
+    }
+    @Override protected java.security.PrivateKey engineGeneratePrivate(java.security.spec.KeySpec spec) throws java.security.spec.InvalidKeySpecException { throw new java.security.spec.InvalidKeySpecException("unsupported"); }
+    @Override protected <T extends java.security.spec.KeySpec> T engineGetKeySpec(java.security.Key key, Class<T> spec) throws java.security.spec.InvalidKeySpecException { throw new java.security.spec.InvalidKeySpecException("unsupported"); }
+    @Override protected java.security.Key engineTranslateKey(java.security.Key key) throws java.security.InvalidKeyException { throw new java.security.InvalidKeyException("unsupported"); }
+  }
+  static final class KeyStoreLikeProvider extends java.security.Provider {
+    KeyStoreLikeProvider() {
+      super("KeyStoreLike", "1.0", "Imitates AndroidKeyStore: lists KeyFactory.Ed25519 but yields keys nothing can verify with");
+      putService(new java.security.Provider.Service(this, "KeyFactory", "Ed25519", KeyStoreLikeKeyFactory.class.getName(), null, null));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     configureEngine();
     try { run(args); } finally {
       // The fallback must really have verified the signatures, not been bypassed.
-      if (System.getenv("OTA_TEST_ENGINE") != null && args[2].startsWith("stage") && fallbackCalls.get() == 0) System.exit(9);
+      String engine = System.getenv("OTA_TEST_ENGINE");
+      if (engine != null && !engine.equals("keystore-first") && args[2].startsWith("stage") && fallbackCalls.get() == 0) System.exit(9);
     }
   }
 
