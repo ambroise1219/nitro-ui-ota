@@ -100,6 +100,7 @@ const CreateApplicationSchema = {
               teamId: { type: "string", minLength: 10, maxLength: 20 },
               appAttestEnvironment: { type: "string", enum: ["development", "production"] },
               signingCertificateSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+              attestationMode: { type: "string", enum: ["required", "optional"] },
             },
           },
         },
@@ -261,6 +262,28 @@ function isLocalDevelopmentBypass(address: string, environment: string): boolean
     process.env.OTA_ALLOW_UNATTESTED_LOCAL === "true" &&
     environment === "development" &&
     isLoopbackAddress(address);
+}
+
+/**
+ * Whether this application platform accepts clients without a provider attestation (attestationMode "optional").
+ * Signed releases and deployments and artifact digests are still verified by the client; only the proof that the
+ * caller is the genuine store-installed app is waived, e.g. for sideloaded builds. A proof that is sent is still verified.
+ */
+async function allowsUnattestedClient(pool: Pool, applicationPublicId: string, platform: Platform): Promise<boolean> {
+  const index = await pool.query<{ organization_id: string; application_id: string }>(
+    "SELECT organization_id, application_id FROM public_app_index WHERE public_id = $1",
+    [applicationPublicId],
+  );
+  const record = index.rows[0];
+  if (!record) return false;
+  return withTenantTransaction(pool, record.organization_id, async (client) => {
+    const result = await client.query<{ mode: string | null }>(
+      `SELECT attestation_config->>'attestationMode' AS mode FROM app_platforms
+       WHERE organization_id = $1 AND application_id = $2 AND platform = $3`,
+      [record.organization_id, record.application_id, platform],
+    );
+    return result.rows[0]?.mode === "optional";
+  });
 }
 
 class AttestationReplayError extends Error {}
@@ -1110,7 +1133,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
         platforms: Array<{
           platform: Platform;
           applicationIdentifier: string;
-          attestationConfig: { teamId?: string; appAttestEnvironment?: "development" | "production"; signingCertificateSha256?: string };
+          attestationConfig: { teamId?: string; appAttestEnvironment?: "development" | "production"; signingCertificateSha256?: string; attestationMode?: "required" | "optional" };
         }>;
       };
       const requestedPlatforms = body.platforms.map((entry) => entry.platform);
@@ -1531,7 +1554,8 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
       if (!parsed.success) return sendError(reply, 400, "VALIDATION_ERROR", "The update-check payload is invalid.");
       const input = parsed.data;
       if (!await enforceRateLimit(rateLimiter, request, reply, "update-check", 180, 60)) return;
-      const localBypass = isLocalDevelopmentBypass(request.ip, input.environment);
+      const localBypass = isLocalDevelopmentBypass(request.ip, input.environment) ||
+        (!input.attestation && await allowsUnattestedClient(dependencies.clientPool, input.applicationPublicId, input.platform));
       let verifiedAttestation: (VerifiedClientAttestation & { organizationId?: string; applicationId?: string }) | undefined;
       if (!localBypass) {
         if (!dependencies.clientAttestationVerifier) {
@@ -1612,7 +1636,7 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
       summary: "Ingest an attested and idempotent client lifecycle batch",
       body: {
         type: "object", additionalProperties: false,
-        required: ["schemaVersion", "applicationPublicId", "platform", "installationId", "events", "attestation"],
+        required: ["schemaVersion", "applicationPublicId", "platform", "installationId", "events"],
         properties: {
           schemaVersion: { const: 1 },
           applicationPublicId: { type: "string" },
@@ -1628,26 +1652,34 @@ export async function buildServer(dependencies: ServerDependencies): Promise<Fas
     if (!parsed.success) return sendError(reply, 400, "VALIDATION_ERROR", "The event batch is invalid.");
     const input = parsed.data;
     if (!await enforceRateLimit(rateLimiter, request, reply, "events", 180, 60)) return;
-    const verifier = dependencies.clientAttestationVerifier;
-    if (!verifier) return sendError(reply, 503, "CLIENT_ATTESTATION_UNAVAILABLE", "Native client attestation verification is not configured.");
-    const verification = await verifyClientAttestation(
-      dependencies.attestationPool, input, input.attestation,
-      computeClientEventsRequestHash(input, input.attestation.nonce), verifier,
-    );
-    if ("statusCode" in verification) return sendError(reply, verification.statusCode, verification.code, verification.message);
+    let verification: (VerifiedClientAttestation & { organizationId?: string; applicationId?: string }) | undefined;
+    if (input.attestation) {
+      const verifier = dependencies.clientAttestationVerifier;
+      if (!verifier) return sendError(reply, 503, "CLIENT_ATTESTATION_UNAVAILABLE", "Native client attestation verification is not configured.");
+      const verified = await verifyClientAttestation(
+        dependencies.attestationPool, input, input.attestation,
+        computeClientEventsRequestHash(input, input.attestation.nonce), verifier,
+      );
+      if ("statusCode" in verified) return sendError(reply, verified.statusCode, verified.code, verified.message);
+      verification = verified;
+    } else if (!await allowsUnattestedClient(dependencies.clientPool, input.applicationPublicId, input.platform)) {
+      return sendError(reply, 401, "CLIENT_ATTESTATION_REQUIRED", "A valid native client attestation is required.");
+    }
     const lookup = await dependencies.clientPool.query<{ organization_id: string; application_id: string }>(
       "SELECT organization_id, application_id FROM public_app_index WHERE public_id = $1",
       [input.applicationPublicId],
     );
     const record = lookup.rows[0];
     if (!record) return sendError(reply, 404, "APP_UNKNOWN", "Application is unknown.");
-    if (verification.organizationId &&
+    if (verification?.organizationId &&
       (verification.organizationId !== record.organization_id || verification.applicationId !== record.application_id)) {
       return sendError(reply, 401, "CLIENT_ATTESTATION_INVALID", "The attestation is not bound to this application.");
     }
     try {
       const response = await withTenantTransaction(dependencies.clientPool, record.organization_id, async (client) => {
-        const identity = await verifyApplicationPlatformIdentity(client, record.organization_id, record.application_id, input, verification);
+        const identity = verification
+          ? await verifyApplicationPlatformIdentity(client, record.organization_id, record.application_id, input, verification)
+          : {};
         if ("statusCode" in identity) throw new EventIngestionError(identity.code, identity.statusCode, identity.message);
         return ingestClientEvents(client, record.organization_id, record.application_id, input, identity);
       });
